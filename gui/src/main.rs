@@ -153,6 +153,8 @@ fn main() {
     let pending_mix: Arc<Mutex<Option<(Vec<String>, f64)>>> = Arc::new(Mutex::new(None));
     // 独立播放头（秒）：不依赖 sink 生命周期，保证竖线常显、点击可定位
     let playhead: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
+    // 看门狗：记录每轨 note_busy 开始时间(std::time::Instant)，超时强制清除，防止进程被中断后永久卡 95%
+    let note_start: Rc<RefCell<Vec<Option<std::time::Instant>>>> = Rc::new(RefCell::new(Vec::new()));
 
     // 导出弹框的每轨选择 model（含四格式勾选）
     let export_rows = Rc::new(slint::VecModel::<ExportRow>::default());
@@ -162,9 +164,29 @@ fn main() {
     {
         let u = ui.clone(); let mx = mixer.clone(); let pend = pending_midi.clone(); let pmix = pending_mix.clone();
         let ph = playhead.clone();
+        let ns = note_start.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
             let u = match u.upgrade() { Some(u) => u, None => return };
+            // 看门狗：note_busy 超过 5 分钟强制清除（转录进程被中断时的兜底）
+            {
+                let mut tr = u.get_tracks();
+                let n = tr.row_count();
+                let mut starts = ns.borrow_mut();
+                if starts.len() < n { starts.resize(n, None); }
+                for i in 0..n {
+                    if let Some(row) = tr.row_data(i) {
+                        if row.note_busy {
+                            let expired = match starts[i] { Some(t) => t.elapsed().as_secs() > 300, None => { starts[i]=Some(std::time::Instant::now()); false } };
+                            if expired {
+                                let mut r = row; r.note_busy=false; r.note_pct=0; tr.set_row_data(i, r);
+                                starts[i]=None;
+                                u.set_status("音符转录超时，已重置（可重试）".into());
+                            }
+                        } else { starts[i]=None; }
+                    }
+                }
+            }
             // 提取完成：构建混音器（UI 线程）
             if let Some((paths, total)) = { slock(&pmix).take() } {
                 if let Ok(stream) = OutputStreamBuilder::open_default_stream() {

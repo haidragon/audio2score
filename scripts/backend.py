@@ -408,9 +408,15 @@ def _notes_from(m):
     return notes
 
 
+# 转录锁：MuScriptor 加载 5.1G 模型，绝不能并发（会把内存/CPU 干死）。
+# 用跨进程文件锁（fcntl.flock）——因为 GUI 每个转录请求是独立的 backend.py 进程，
+# 进程内 threading.Lock 无效，必须用文件锁才能串行化。
+import fcntl as _fcntl
+_TRANSCRIBE_LOCK_FILE = ROOT / ".tmp" / "transcribe.lock"
+
 def cmd_view_midi(a):
     """查看音符：若 .mid 不存在则用该轨音频现场转录，再返回音符。
-    进度通过 stderr 的 log(pct) 输出，供 GUI 进度条从左往右显示。
+    转录全局串行（一次只加载一个模型）；进度通过 stderr log(pct) 输出。
     """
     import mido
     import soundfile as sf
@@ -423,27 +429,21 @@ def cmd_view_midi(a):
         if not audio or not audio.exists():
             out({"ok": False, "error": "缺少 MIDI 且无对应音轨音频"})
             return
-        log("读取音频…", 5)
-        from separate import transcribe_to_midi
-        data, sr = sf.read(str(audio), dtype="float32", always_2d=True)
-        log("加载转录模型…", 15)
-        mid.parent.mkdir(parents=True, exist_ok=True)
-        # 转录是整块 subprocess，无法细分；用线程每秒递增 pct 让进度条平滑推进(15→85)
-        import threading, time
-        state = {"pct": 15, "run": True}
-        def tick():
-            while state["run"] and state["pct"] < 85:
-                time.sleep(1.0)
-                if state["run"]:
-                    state["pct"] = min(85, state["pct"] + 3)
-                    log("转录中…", state["pct"])
-        th = threading.Thread(target=tick, daemon=True)
-        th.start()
+        log("等待转录队列…", 5)
+        _TRANSCRIBE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _lf = open(_TRANSCRIBE_LOCK_FILE, "w")
+        _fcntl.flock(_lf, _fcntl.LOCK_EX)   # 跨进程排他锁：一次只转一个，避免多份模型吃爆内存
         try:
+            log("读取音频…", 12)
+            from separate import transcribe_to_midi
+            data, sr = sf.read(str(audio), dtype="float32", always_2d=True)
+            log("加载转录模型（首次较慢）…", 20)
+            mid.parent.mkdir(parents=True, exist_ok=True)
             transcribe_to_midi(data.T, mid, sr)
+            log("转录完成", 90)
         finally:
-            state["run"] = False
-        log("转录完成", 90)
+            _fcntl.flock(_lf, _fcntl.LOCK_UN)
+            _lf.close()
     if not mid.exists():
         out({"ok": False, "error": "转录未生成 MIDI"})
         return

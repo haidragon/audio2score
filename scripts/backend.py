@@ -453,6 +453,76 @@ def cmd_view_midi(a):
          "range": [min((n["pitch"] for n in notes), default=0),
                    max((n["pitch"] for n in notes), default=0)]})
 
+def cmd_score_notes(a):
+    """生成五线谱音符数据（供 GUI Canvas 画五线谱）。
+
+    从已有 .mid 用 music21 解析出每个音符的五线谱信息：
+    step/octave/alter(升降号)/diatonic(纵向位置)/start_sec/dur_sec/时值。
+    不加载任何大模型。若 .mid 不存在则返回 need_midi 让 GUI 提示先转录。
+    """
+    import os
+    from music21 import converter
+    mid = resolve(a["midi"])
+    if not mid.exists():
+        # 现场转录该轨（复用全局文件锁，绝不并发加载多份 5.1G 模型）
+        audio = resolve(a.get("audio", ""))
+        if not audio or not audio.exists():
+            out({"ok": False, "need_midi": True, "error": "缺少 MIDI 且无对应音轨音频"})
+            return
+        log("乐谱：等待转录队列…", 5)
+        import fcntl as _f
+        lk = ROOT / ".tmp" / "transcribe.lock"
+        lk.parent.mkdir(parents=True, exist_ok=True)
+        with open(lk, "w") as lf:
+            _f.flock(lf, _f.LOCK_EX)
+            if not mid.exists():
+                log("乐谱：加载模型转录…", 20)
+                try:
+                    import soundfile as sf
+                    from separate import transcribe_to_midi
+                    data, sr = sf.read(str(audio), dtype="float32", always_2d=True)
+                    mid.parent.mkdir(parents=True, exist_ok=True)
+                    transcribe_to_midi(data.T, mid, sr)
+                except Exception as e:
+                    out({"ok": False, "error": f"转录失败: {e}"})
+                    return
+            _f.flock(lf, _f.LOCK_UN)
+        log("乐谱：转录完成", 40)
+    cfg = ROOT / ".cache" / "music21"
+    cfg.mkdir(parents=True, exist_ok=True)
+    os.environ["HOME"] = str(cfg)
+    try:
+        score = converter.parse(str(mid))
+    except Exception as e:
+        out({"ok": False, "error": f"解析 MIDI 失败: {e}"})
+        return
+    # tempo -> 每拍秒数
+    bpm = 120.0
+    for m in score.recurse().getElementsByClass('MetronomeMark'):
+        bpm = m.number
+        break
+    sec_per_beat = 60.0 / max(1.0, bpm)
+    notes = []
+    # 取音符最多的轨（主乐器轨）；用累积拍位置，避免 measure 相对 offset 导致时间塌缩
+    part = max(score.parts, key=lambda p: len(list(p.recurse().notes))) if score.parts else None
+    beat = 0.0
+    if part:
+        for x in part.recurse().notesAndRests:
+            ql = float(x.duration.quarterLength)
+            if x.isNote:
+                p_ = x.pitch
+                diatonic = (p_.octave * 7 + "CDEFGAB".index(p_.step))
+                notes.append({"step": p_.step, "oct": p_.octave, "alter": int(p_.alter or 0),
+                              "diatonic": diatonic, "beat": round(beat, 3),
+                              "start": round(beat * sec_per_beat, 3),
+                              "dur": round(ql * sec_per_beat, 3),
+                              "beats": round(ql, 3), "type": x.duration.type})
+            beat += ql
+    out({"ok": True, "notes": notes, "count": len(notes), "bpm": round(bpm, 1),
+         "beats": round(float(beat), 2),
+         "duration": round(max((n["start"]+n["dur"] for n in notes), default=0), 2)})
+
+
 def cmd_render_midi(a):
     """把 MIDI 用简易合成（衰减正弦+泛音，模拟钢琴）渲染成 wav 供试听。零外部依赖。"""
     import mido
@@ -600,51 +670,120 @@ def _mix_audio(d, names, outpath, fmt):
     return True, "ok"
 
 
+def _midi_to_xml(src, dst):
+    """用 music21 把 MIDI 转 MusicXML（纯本地，零大模型加载）。返回是否成功。"""
+    try:
+        import os
+        from music21 import converter
+        cfg = ROOT / ".cache" / "music21"
+        cfg.mkdir(parents=True, exist_ok=True)
+        os.environ["HOME"] = str(cfg)
+        score = converter.parse(str(src))
+        score.write("musicxml", fp=str(dst))
+        return dst.exists()
+    except Exception as e:
+        log(f"MusicXML 转换失败 {src.name}: {e}", 95)
+        return False
+
+
 def cmd_export(a):
-    """按弹框选择导出：每轨勾选格式单独导出 + 可选合并轨(音频混音+MIDI合并)。"""
+    """按弹框选择导出：每轨勾选格式 + 可选合并轨。
+
+    资源策略（防止把电脑打死）：
+    - 本命令不加载任何大模型。wav/flac/mp3/midi 直接复制已有产物；
+      musicxml 用 music21 从已有 .mid 转换（零模型）。
+    - 若缺 .mid，跳过该格式并在结果 missing 里标注，提示用户先用「音符/乐谱」按钮生成。
+    - 进度逐项递增 log(pct)，GUI 进度条从左到右显示。
+    """
     d = resolve(a["dir"])
     outdir = resolve(a.get("outdir", str(d / "导出")))
     outdir.mkdir(parents=True, exist_ok=True)
-    rows = a.get("rows", [])       # [{name, wav, flac, mp3, midi}]
-    merge = a.get("merge", {})     # {on, wav, flac, mp3, midi}
-    files = []
-    total_steps = len(rows) * 4 + (4 if merge.get("on") else 0)
-    step = 0
-    # 1) 每条选中轨的勾选格式：复制源目录已有文件到导出目录
+    rows = a.get("rows", [])       # [{name, sel, wav, flac, mp3, midi, xml}]
+    merge = a.get("merge", {})     # {on, wav, flac, mp3, midi, xml}
+    # GUI 传的 key 是 xml；后端内部统一用 musicxml，这里归一化一次
+    for _r in rows:
+        if "xml" in _r:
+            _r["musicxml"] = _r.pop("xml")
+    if "xml" in merge:
+        merge["musicxml"] = merge.pop("xml")
+    fmts = ("wav", "flac", "mp3", "midi", "musicxml")
+    files, missing = [], []
+
+    # 总步数（进度分母）
+    total = 0
     for row in rows:
+        if not row.get("sel", True):
+            continue
+        total += sum(1 for f in fmts if row.get(f))
+    if merge.get("on"):
+        total += sum(1 for f in fmts if merge.get(f))
+    total = max(1, total)
+    step = [0]
+
+    def tick(label):
+        step[0] += 1
+        log(label, int(95 * step[0] / total))
+
+    # 1) 每条选中轨的勾选格式
+    for row in rows:
+        if not row.get("sel", True):
+            continue
         name = row.get("name", "")
-        for fmt in ("wav", "flac", "mp3", "midi"):
+        for fmt in fmts:
             if not row.get(fmt):
                 continue
-            ext = "mid" if fmt == "midi" else fmt
-            src = d / f"{name}.{ext}"
-            if src.exists():
-                shutil.copy2(src, outdir / f"{name}.{ext}")
-                files.append(f"{name}.{ext}")
-            step += 1
-            log(f"导出 {name}.{ext}", int(80 * step / max(1, total_steps)))
+            src = d / f"{name}.mid" if fmt in ("midi", "musicxml") else d / f"{name}.{fmt}"
+            ext = "mid" if fmt == "midi" else ("musicxml" if fmt == "musicxml" else fmt)
+            dst = outdir / f"{name}.{ext}"
+            if not src.exists():
+                missing.append(f"{name}.{ext}")
+                tick(f"跳过 {name}.{ext}（缺源）")
+                continue
+            if fmt == "musicxml":
+                if not _midi_to_xml(src, dst):
+                    missing.append(f"{name}.musicxml")
+                    tick(f"转换失败 {name}.musicxml")
+                    continue
+            else:
+                shutil.copy2(src, dst)
+            files.append(dst.name)
+            tick(f"导出 {dst.name}")
+
     # 2) 合并轨
-    merged_names = [r.get("name", "") for r in rows if any(r.get(f) for f in ("wav", "flac", "mp3", "midi"))]
+    merged_names = [r.get("name", "") for r in rows
+                    if r.get("sel", True) and any(r.get(f) for f in fmts)]
     mfiles = []
     if merge.get("on") and merged_names:
-        if merge.get("midi"):
-            ok, msg = _merge_midi(d, merged_names, outdir / "合并.mid")
+        need_mid = merge.get("midi") or merge.get("musicxml")
+        merged_mid = outdir / "合并.mid"
+        if need_mid:
+            ok, msg = _merge_midi(d, merged_names, merged_mid)
             if ok:
-                mfiles.append("合并.mid")
+                if merge.get("midi"):
+                    mfiles.append("合并.mid")
+                tick("合并 MIDI")
+                if merge.get("musicxml"):
+                    if _midi_to_xml(merged_mid, outdir / "合并.musicxml"):
+                        mfiles.append("合并.musicxml")
+                    else:
+                        missing.append("合并.musicxml")
+                    tick("合并 MusicXML")
             else:
-                log(f"合并MIDI失败: {msg}", 85)
-            step += 1
+                missing.append("合并.mid")
+                log(f"合并MIDI失败: {msg}", 95)
         for fmt in ("wav", "flac", "mp3"):
             if merge.get(fmt):
                 ok, msg = _mix_audio(d, merged_names, outdir / f"合并.{fmt}", fmt)
                 if ok:
                     mfiles.append(f"合并.{fmt}")
                 else:
-                    log(f"合并音频失败: {msg}", 90)
-                step += 1
+                    missing.append(f"合并.{fmt}")
+                tick(f"合并 {fmt.upper()}")
+
     log("导出完成", 100)
     out({"ok": True, "outdir": str(outdir), "files": files + mfiles,
-         "count": len(files) + len(mfiles)})
+         "count": len(files) + len(mfiles), "missing": missing,
+         "hint": "若缺 MIDI/MusicXML，请先点该轨「音符/乐谱」按钮生成 MIDI（已串行，不会加载多份模型）" if missing else ""})
 
 
 def cmd_set_tempo(a):
@@ -696,7 +835,7 @@ def main():
         "list_stems": cmd_list_stems, "separate": cmd_separate, "merge": cmd_merge,
         "waveform": cmd_waveform, "waveforms": cmd_waveforms, "midi_notes": cmd_midi_notes,
         "render_midi": cmd_render_midi, "export": cmd_export, "set_tempo": cmd_set_tempo,
-        "view_midi": cmd_view_midi,
+        "view_midi": cmd_view_midi, "score_notes": cmd_score_notes,
     }
     fn = handlers.get(cmd)
     if not fn:

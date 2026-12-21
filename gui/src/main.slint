@@ -1,6 +1,7 @@
 import { Button, ComboBox, ScrollView, Slider, CheckBox, LineEdit } from "std-widgets.slint";
 
 export struct NoteBox { x: float, y: float, w: float, h: float, vel: float, pitch: float, start: float, end: float, }
+export struct ScoreNote { step: string, oct: int, alter: int, diatonic: int, beat: float, start: float, dur: float, beats: float, }
 export struct WaveTrack { name: string, cn: string, notes: int, duration: float, has-midi: bool, peaks: [float], volume: float, pan: float, muted: bool, solo: bool, note-busy: bool, note-pct: int, }
 
 component Btn inherits Button { height: 28px; }
@@ -146,13 +147,86 @@ component PianoRoll inherits Rectangle {
     Text { text: root.empty-msg ? "点音轨的「查看音符」显示钢琴卷帘" : ""; color: #4a5163; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
 }
 
+// ── 五线谱视图：符头按 beat 横向、diatonic 纵向排列 ──
+component StaffNote inherits Rectangle {
+    in property <ScoreNote> note;
+    in property <float> view-start;
+    in property <float> view-span;
+    in property <length> area-width: 600px;
+    in property <length> line-gap: 13px;
+    in property <length> center-y: 90px;
+    x: (root.note.beat - root.view-start) / root.view-span * root.area-width;
+    width: max(4px, root.note.beats / root.view-span * root.area-width);
+    height: 100%;
+    // 符头椭圆：diatonic 34(B4) 在中线；每单位半间距
+    Rectangle {
+        x: max(0px, (root.width - 12px) / 2);
+        y: root.center-y - (root.note.diatonic - 34) * (root.line-gap / 2) - 6px;
+        width: 12px; height: 9px; border-radius: 5px;
+        background: root.note.alter != 0 ? #ffb454 : #e8ebf2;
+        transform-rotation: -20deg;
+        opacity: (root.note.beat >= root.view-start - 1 && root.note.beat <= root.view-start + root.view-span + 1) ? 1 : 0;
+    }
+    // 符干
+    Rectangle {
+        x: max(0px, (root.width - 12px) / 2) + 10px;
+        y: root.center-y - (root.note.diatonic - 34) * (root.line-gap / 2) - 22px;
+        width: 1.5px; height: 20px;
+        background: #c9d0e0;
+        opacity: (root.note.beat >= root.view-start - 1 && root.note.beat <= root.view-start + root.view-span + 1) ? 1 : 0;
+    }
+    // 升降号
+    Text { text: root.note.alter == 1 ? "#" : (root.note.alter == -1 ? "b" : "");
+        x: max(0px, (root.width - 12px) / 2) - 9px;
+        y: root.center-y - (root.note.diatonic - 34) * (root.line-gap / 2) - 7px;
+        font-size: 11px; color: #ffb454; }
+}
+
+component StaffNotation inherits Rectangle {
+    in property <[ScoreNote]> notes;
+    in property <float> view-start;    // 起始拍
+    in property <float> view-span;     // 可见拍数
+    in property <float> play-beat;     // 当前播放拍
+    in property <bool> empty-msg;
+    callback seek(float);              // 窗口内比例 0..1
+    background: #f4f1e8; border-radius: 6px; clip: true;   // 五线谱用浅色纸面
+    // 五条谱线（高音谱表 E4/G4/B4/D5/F5 = diatonic 30/32/34/36/38）
+    for i in 5: Rectangle {
+        y: 90px - (30 + i*2 - 34) * (13px / 2) - 1px;
+        width: 100%; height: 1px; background: #2a2a2a;
+    }
+    // 高音谱号标记（用文字，避免 emoji）
+    Text { text: "𝄞"; x: 6px; y: 48px; font-size: 62px; color: #2a2a2a; }
+    // 音符区（左侧留 44px 给谱号）
+    notes-area := Rectangle {
+        x: 44px; width: parent.width - 44px; height: 100%;
+        // 小节竖线（每 4 拍）
+        for i in 40: Rectangle {
+            x: (i*4 - root.view-start) / root.view-span * parent.width;
+            width: 1px; height: 180px; y: 0;
+            background: Math.mod(i,1) == 0 ? #c8c2b0 : transparent;
+        }
+        for n in root.notes: StaffNote {
+            note: n; view-start: root.view-start; view-span: root.view-span;
+            area-width: notes-area.width;
+        }
+        // 播放头（红色竖线）
+        Rectangle { x: (root.play-beat - root.view-start) / root.view-span * parent.width;
+            width: 2px; height: 100%; background: #e5484d;
+            opacity: (root.play-beat >= root.view-start && root.play-beat <= root.view-start + root.view-span) ? 1 : 0; }
+        TouchArea { width: 100%; height: 100%; clicked => { root.seek(clamp(self.mouse-x / self.width, 0, 1)); } }
+    }
+    Text { text: root.empty-msg ? "点音轨的「乐谱」显示五线谱" : ""; color: #6f7b95; font-size: 12px;
+        horizontal-alignment: center; vertical-alignment: center; }
+}
+
 // ── DAW 音轨：左侧轨道头 + 右侧波形 ──
 component DawTrack inherits Rectangle {
     in property <WaveTrack> info; in property <int> index; in property <float> play-pos;
     in property <length> row-height: 72px;   // 由外层按容器高度均分计算
     callback toggle-solo(int); callback toggle-mute(int); callback set-volume(int, float);
     callback set-pan(int, float);
-    callback seek(float); callback view(int);
+    callback seek(float); callback view(int); callback view-score(int);
     callback open-track-menu(int, length, length);  // idx, 按钮绝对x, 按钮绝对y
     height: root.row-height;
     background: Math.mod(index, 2) == 0 ? #191c27 : #151822;
@@ -193,6 +267,13 @@ component DawTrack inherits Rectangle {
                                 horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea { width: 100%; height: 100%; enabled: !root.info.note-busy; clicked => { root.view(root.index); } }
                         }
+                        Rectangle {
+                            width: 42px; height: 22px; border-radius: 4px;
+                            background: #2f3a52;
+                            Text { text: "乐谱"; font-size: 10px; color: #b8c4e0;
+                                horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { width: 100%; height: 100%; clicked => { root.view-score(root.index); } }
+                        }
                     }
                     // 音量推子（带浮标可拖）+ dB
                     HorizontalLayout { spacing: 6px; height: 16px;
@@ -226,7 +307,7 @@ component DawTrack inherits Rectangle {
 }
 
 // ── 导出弹框：每轨四格式 + 合并轨四格式 ──
-export struct ExportRow { name: string, cn: string, sel: bool, wav: bool, flac: bool, mp3: bool, midi: bool, }
+export struct ExportRow { name: string, cn: string, sel: bool, wav: bool, flac: bool, mp3: bool, midi: bool, xml: bool, }
 
 // 自定义勾选框（深色，避免原生 CheckBox 灰块）
 component Tick inherits Rectangle {
@@ -245,7 +326,7 @@ component ExportDialog inherits Rectangle {
     in property <[ExportRow]> rows;
     in-out property <bool> merge-on;
     in-out property <bool> merge-wav; in-out property <bool> merge-flac;
-    in-out property <bool> merge-mp3; in-out property <bool> merge-midi;
+    in-out property <bool> merge-mp3; in-out property <bool> merge-midi; in-out property <bool> merge-xml;
     callback toggle-sel(int); callback toggle-fmt(int, int);
     callback select-all(bool); callback set-merge-on(bool); callback set-merge-fmt(int);
     callback confirm(); callback cancel();
@@ -261,7 +342,8 @@ component ExportDialog inherits Rectangle {
                 Text { text: "wav"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
                 Text { text: "flac"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
                 Text { text: "mp3"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
-                Text { text: "MIDI"; font-size: 10px; color: #6f7b95; width: 34px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "MIDI"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "XML"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
             }
             ScrollView { vertical-stretch: 1;
                 VerticalLayout { spacing: 5px;
@@ -274,6 +356,7 @@ component ExportDialog inherits Rectangle {
                             Tick { checked: r.flac; enabled: r.sel; toggled => { root.toggle-fmt(i, 1); } }
                             Tick { checked: r.mp3; enabled: r.sel; toggled => { root.toggle-fmt(i, 2); } }
                             Tick { checked: r.midi; enabled: r.sel; toggled => { root.toggle-fmt(i, 3); } }
+                            Tick { checked: r.xml; enabled: r.sel; toggled => { root.toggle-fmt(i, 4); } }
                         }
                     }
                 }
@@ -300,6 +383,8 @@ component ExportDialog inherits Rectangle {
                         Text { text: "mp3"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
                         Tick { checked: root.merge-midi; enabled: root.merge-on; toggled => { root.set-merge-fmt(3); } }
                         Text { text: "MIDI"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
+                        Tick { checked: root.merge-xml; enabled: root.merge-on; toggled => { root.set-merge-fmt(4); } }
+                        Text { text: "XML"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
                     }
                 }
@@ -376,6 +461,7 @@ export component App inherits Window {
     in-out property <bool> export-merge-flac: false;
     in-out property <bool> export-merge-mp3: false;
     in-out property <bool> export-merge-midi: true;
+    in-out property <bool> export-merge-xml: true;
     // 拍号 / BPM 弹框
     in-out property <string> time-signature: "4/4";
     in-out property <bool> show-tempo: false;
@@ -399,7 +485,15 @@ export component App inherits Window {
     in-out property <bool> roll-follow-on: false;   // 卷帘跟随播放开关
     in-out property <bool> note-busy: false;         // 音符转录中
     in-out property <float> note-progress: 0;        // 转录进度 0..1（从左往右）
+    in-out property <[ScoreNote]> score-notes;
+    in-out property <float> score-view-start: 0;    // 五线谱起始拍
+    in-out property <float> score-span: 32;         // 可见拍数（8小节）
+    in-out property <float> score-play-beat: 0;     // 当前播放拍
+    in-out property <bool> score-follow-on: false;  // 五线谱跟随播放
+    in-out property <string> score-title: "五线谱";
     callback roll-seek(float); callback roll-zoom(int); callback roll-follow(bool);
+    callback view-score(int); callback score-zoom(int); callback score-follow(bool);
+    callback score-seek(float);
     callback open-export(); callback export-toggle-sel(int); callback export-toggle-fmt(int, int);
     callback export-all(bool); callback export-set-merge-on(bool); callback export-set-merge-fmt(int);
     callback export-confirm(); callback export-cancel();
@@ -461,7 +555,11 @@ export component App inherits Window {
                         }
                     }
                     Rectangle { vertical-stretch: 1; }
-                    Btn { text: root.view-mode == 0 ? "钢琴卷帘 →" : "← 音轨列表"; height: 30px; clicked => { root.set-view(root.view-mode == 0 ? 1 : 0); } }
+                    HorizontalLayout { spacing: 4px; height: 30px;
+                        Btn { text: "音轨"; checked: root.view-mode == 0; clicked => { root.set-view(0); } }
+                        Btn { text: "音符"; checked: root.view-mode == 1; clicked => { root.set-view(1); } }
+                        Btn { text: "乐谱"; checked: root.view-mode == 2; clicked => { root.set-view(2); } }
+                    }
                 }
             }
 
@@ -490,6 +588,7 @@ export component App inherits Window {
                                 set-pan(idx, p) => { root.set-pan(idx, p); }
                                 seek(p) => { root.seek(p); }
                                 view(idx) => { root.view(idx); }
+                                view-score(idx) => { root.view-score(idx); }
                                 open-track-menu(idx, mx, my) => { root.open-track-menu(idx, mx, my); }
                             }
                         }
@@ -523,6 +622,34 @@ export component App inherits Window {
                         }
                     }
                 }
+                if root.view-mode == 2: Rectangle {
+                    width: 100%; height: 100%;
+                    VerticalLayout { spacing: 6px; padding: 8px;
+                        Text { text: root.score-title; font-size: 12px; color: #c9d0e0; }
+                        if root.note-busy: Rectangle { height: 10px; background: #0f1119; border-radius: 5px;
+                            Rectangle { x: 0; width: parent.width * root.note-progress; height: 100%; background: #4dd0c1; border-radius: 5px; }
+                        }
+                        StaffNotation { notes: root.score-notes; vertical-stretch: 1;
+                            view-start: root.score-view-start; view-span: root.score-span;
+                            play-beat: root.score-play-beat; empty-msg: root.score-notes.length == 0;
+                            seek(p) => { root.score-seek(p); } }
+                        HorizontalLayout { spacing: 8px; height: 28px;
+                            Btn { text: "−"; width: 26px; clicked => { root.score-zoom(-1); } }
+                            Text { text: Math.round(root.score-span) + "拍"; font-size: 10px; color: #c9d0e0; width: 44px; vertical-alignment: center; }
+                            Btn { text: "+"; width: 26px; clicked => { root.score-zoom(1); } }
+                            Slider { minimum: 0; maximum: 1600; value: root.score-view-start; horizontal-stretch: 1; changed => { root.score-view-start = self.value; } }
+                            Rectangle {
+                                width: 92px; height: 26px; border-radius: 5px;
+                                background: root.score-follow-on ? #2d6a5f : #242838;
+                                border-width: 1px; border-color: root.score-follow-on ? #4dd0c1 : #3a4054;
+                                Text { text: root.score-follow-on ? "● 跟随中" : "○ 跟随播放"; font-size: 10px;
+                                    color: root.score-follow-on ? #7ff0dc : #9aa3b8;
+                                    horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { width: 100%; height: 100%; clicked => { root.score-follow(!root.score-follow-on); } }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -530,7 +657,7 @@ export component App inherits Window {
     if root.show-export: ExportDialog { rows: root.export-rows;
         merge-on: root.export-merge-on;
         merge-wav: root.export-merge-wav; merge-flac: root.export-merge-flac;
-        merge-mp3: root.export-merge-mp3; merge-midi: root.export-merge-midi;
+        merge-mp3: root.export-merge-mp3; merge-midi: root.export-merge-midi; merge-xml: root.export-merge-xml;
         toggle-sel(i) => { root.export-toggle-sel(i); }
         toggle-fmt(i, f) => { root.export-toggle-fmt(i, f); }
         confirm => { root.export-confirm(); } cancel => { root.export-cancel(); }

@@ -1,0 +1,51 @@
+# ===== 大文件 / 环境（不提交，新机器自行搭建，见 BUILD.md）=====
+.venv/
+models/
+.torch/
+.cache/
+.tmp/
+tmp/
+
+# ===== Rust 编译产物 =====
+gui/target/
+
+# ===== 打包好的 App（生成物，可用 BUILD.md 的命令重建）=====
+gui/音轨工坊.app/
+*.app/
+
+# ===== 第三方 vendored 源码（DuET，可选，体积大，自行获取）=====
+vendors/
+
+# ===== 产物与缓存 =====
+output/
+__pycache__/
+*.pyc
+*.pyo
+
+# ===== macOS AppleDouble 伴生文件（外置卷特有）=====
+._*
+.DS_Store
+
+# ===== 音频/模型/日志文件（样本可选，其余不提交）=====
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.mid
+*.musicxml
+*.ckpt
+*.safetensors
+*.log
+
+# ===== 保留样本音频（如需提交样本，注释掉上面 *.mp3 并保留这里）=====
+# !samples/*.mp3
+# !样本/*.mp3
+
+# ===== 编辑器 / 系统 =====
+*.swp
+.idea/
+.vscode/
+
+# ===== 内部技能文件（非项目源码）=====
+.loomy-skill-learned-*/

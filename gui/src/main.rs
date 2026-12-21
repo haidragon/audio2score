@@ -1,0 +1,803 @@
+slint::include_modules!();
+
+use std::cell::RefCell;
+use std::collections::{HashSet, HashMap};
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::source::Source as _;
+use slint::Model;
+
+const ROOT: &str = "/Volumes/haidragon-F/琴谱/code/audio2score";
+const PY: &str = "/Volumes/haidragon-F/琴谱/code/audio2score/.venv/bin/python";
+const BACKEND: &str = "/Volumes/haidragon-F/琴谱/code/audio2score/scripts/backend.py";
+const CRASH_LOG: &str = "/Volumes/haidragon-F/琴谱/code/audio2score/.tmp/crash.log";
+
+fn stamp() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    format!("t={}", s)
+}
+fn logline(s: String) { if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(CRASH_LOG) { let _ = writeln!(f, "{}", s); } }
+fn guard<F: FnOnce()>(tag: &'static str, f: F) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(_) => {},
+        Err(e) => logline(format!("[{}] CAUGHT {}: {}", stamp(), tag,
+            e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "?".into()))),
+    }
+}
+fn slock<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+fn spawn_task<F, T, D>(work: F, done: D)
+where F: FnOnce() -> T + Send + 'static, T: Send + 'static, D: FnOnce(T) + Send + 'static {
+    std::thread::spawn(move || { let r = work(); let _ = slint::invoke_from_event_loop(move || guard("task_done", move || done(r))); });
+}
+
+fn call_backend<F>(cmd: &str, payload: serde_json::Value, on_progress: Option<F>) -> serde_json::Value
+where F: Fn(i32, String) {
+    use std::io::BufRead;
+    let mut child = match Command::new(PY).arg(BACKEND).arg(cmd)
+        .env("HF_HUB_OFFLINE", "1").env("TORCH_HOME", format!("{}/.torch", ROOT)).env("TMPDIR", format!("{}/.tmp", ROOT))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c, Err(e) => return serde_json::json!({"ok": false, "error": format!("无法启动后端: {}", e)}),
+    };
+    if let Some(mut s) = child.stdin.take() { let _ = s.write_all(payload.to_string().as_bytes()); }
+    if let (Some(stderr), Some(cb)) = (child.stderr.take(), on_progress) {
+        for line in std::io::BufReader::new(stderr).lines() {
+            if let Ok(l) = line { if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
+                if let Some(p) = v.get("pct").and_then(|x| x.as_i64()) {
+                    let msg = v.get("log").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    cb(p as i32, msg);
+                }
+            }}
+        }
+    }
+    let out = match child.wait_with_output() { Ok(o) => o, Err(e) => return serde_json::json!({"ok": false, "error": format!("等待失败: {}", e)}) };
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(text.lines().last().unwrap_or("{}")).unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "解析失败"}))
+}
+
+fn fmt_time(sec: f64) -> String { if !sec.is_finite() || sec < 0.0 { "0:00".into() } else { let s = sec as u64; format!("{}:{:02}", s/60, s%60) } }
+
+struct VolumeSource<S> { inner: S, vol: Arc<Mutex<f32>>, pan: Arc<Mutex<f32>>, idx: usize }
+impl<S: Source> Iterator for VolumeSource<S> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        let v = *slock(&self.vol); let p = *slock(&self.pan);
+        // 立体声交错 L,R,L,R...：偶数为左、奇数为右；pan=-1全左, +1全右, 0居中
+        let (lg, rg) = if p < 0.0 { (1.0, 1.0 + p) } else { (1.0 - p, 1.0) };
+        let g = if self.idx % 2 == 0 { lg } else { rg };
+        let sample = self.inner.next();
+        self.idx += 1;
+        sample.map(|x| x * v * g)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+}
+impl<S: Source> Source for VolumeSource<S> {
+    fn current_span_len(&self) -> Option<usize> { self.inner.current_span_len() }
+    fn channels(&self) -> u16 { self.inner.channels() }
+    fn sample_rate(&self) -> u32 { self.inner.sample_rate() }
+    fn total_duration(&self) -> Option<Duration> { self.inner.total_duration() }
+    fn try_seek(&mut self, p: Duration) -> Result<(), rodio::source::SeekError> { self.inner.try_seek(p) }
+}
+
+// 混音播放器：一个 stream + 每轨一个 sink（共享 mixer 才是真混音）。
+// 注意：rodio 的 Sink 是串行队列，多个 source append 到同一 sink 会排队播放，
+// 而不是同时发声——所以必须每轨一个 sink，都连到同一个 stream.mixer()。
+struct Mixer {
+    stream: OutputStream,
+    sinks: Vec<Option<Sink>>,   // 每轨一个 sink（未加载/静音/solo 排除时为 None）
+    paths: Vec<String>,          // 各轨音频路径（按 index）
+    vols: Vec<Arc<Mutex<f32>>>, // 各轨音量（静音=0）
+    pans: Vec<Arc<Mutex<f32>>>, // 各轨声像 -1(全左)..0(中)..1(全右)
+    muted: Vec<bool>,
+    solo: Vec<bool>,
+    total_sec: f64,
+    playing: bool,
+}
+type MixerRef = Rc<RefCell<Option<Mixer>>>;
+
+// 构建/重建混音：有 solo 轨时只播 solo 轨，否则播所有未静音轨。
+// 每轨独立 sink，停掉旧的再重建，保证所有激活轨同时发声、位置同步。
+fn rebuild_mixer(m: &mut Mixer, start: Duration, play: bool) {
+    // 停掉并清空所有旧 sink
+    for s in m.sinks.iter().flatten() { s.stop(); s.clear(); }
+    m.sinks.clear();
+    let any_solo = m.solo.iter().any(|x| *x);
+    for (i, p) in m.paths.iter().enumerate() {
+        if m.muted[i] { m.sinks.push(None); continue; }
+        if any_solo && !m.solo[i] { m.sinks.push(None); continue; }
+        let sink = Sink::connect_new(&m.stream.mixer());
+        if let Ok(f) = File::open(p) {
+            if let Ok(dec) = Decoder::try_from(f) {
+                sink.append(VolumeSource { inner: dec, vol: m.vols[i].clone(), pan: m.pans[i].clone(), idx: 0 });
+                if !start.is_zero() { let _ = sink.try_seek(start); }
+                // 关键：Sink 创建后默认就是播放态，必须显式 pause！否则提取完自动播。
+                if play { sink.play(); } else { sink.pause(); }
+                m.sinks.push(Some(sink));
+                continue;
+            }
+        }
+        m.sinks.push(None);
+    }
+    m.playing = play;
+}
+
+fn main() {
+    let _ = std::fs::create_dir_all(format!("{}/.tmp", ROOT));
+    let _ = std::fs::write(CRASH_LOG, "");
+    let cp = CRASH_LOG.to_string();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&cp) { let _ = writeln!(f, "[{}] PANIC: {}", stamp(), info); }
+    }));
+
+    let app = App::new().unwrap();
+    let ui = app.as_weak();
+
+    let audio_path: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let outdir: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let selected: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));  // 导出弹框选择
+    let names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
+    let format: Arc<Mutex<String>> = Arc::new(Mutex::new("flac".into()));
+    let rename_idx: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));  // 当前重命名/操作的轨序号
+    let mixer: MixerRef = Rc::new(RefCell::new(None));
+    let pending_midi: Arc<Mutex<Vec<(String, String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    // 提取完成后要构建的混音数据（Send，done 线程设置，Timer 在 UI 线程构建 mixer）
+    let pending_mix: Arc<Mutex<Option<(Vec<String>, f64)>>> = Arc::new(Mutex::new(None));
+    // 独立播放头（秒）：不依赖 sink 生命周期，保证竖线常显、点击可定位
+    let playhead: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
+
+    // 导出弹框的每轨选择 model（含四格式勾选）
+    let export_rows = Rc::new(slint::VecModel::<ExportRow>::default());
+    app.set_export_rows(slint::ModelRc::from(export_rows.clone()));
+
+    // ---- 定时器：刷新播放进度；处理待播 MIDI ----
+    {
+        let u = ui.clone(); let mx = mixer.clone(); let pend = pending_midi.clone(); let pmix = pending_mix.clone();
+        let ph = playhead.clone();
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
+            let u = match u.upgrade() { Some(u) => u, None => return };
+            // 提取完成：构建混音器（UI 线程）
+            if let Some((paths, total)) = { slock(&pmix).take() } {
+                if let Ok(stream) = OutputStreamBuilder::open_default_stream() {
+                    let vols = (0..paths.len()).map(|_| Arc::new(Mutex::new(1.0f32))).collect();
+                    let pans = (0..paths.len()).map(|_| Arc::new(Mutex::new(0.0f32))).collect();
+                    let mut m = Mixer { stream, sinks: Vec::new(), paths: paths.clone(), vols, pans, muted: vec![false; paths.len()], solo: vec![false; paths.len()], total_sec: total, playing: false };
+                    rebuild_mixer(&mut m, Duration::ZERO, false);
+                    *slock(&ph) = 0.0;  // 新提取：播放头归零，绝不自播
+                    *mx.borrow_mut() = Some(m);
+                }
+            }
+            // 待播 MIDI：单独 sink 播放，不进混音
+            if let Some((wav, nm, notes)) = { let mut q = slock(&pend); if q.is_empty() { None } else { Some(q.remove(0)) } } {
+                guard("midi_play", || {
+                    let dec = File::open(&wav).ok().and_then(|f| Decoder::try_from(f).ok());
+                    if let (Some(dec), Some(m)) = (dec, mx.borrow().as_ref()) {
+                        let sink = Sink::connect_new(m.stream.mixer());
+                        sink.append(dec); sink.play();
+                        std::mem::forget(sink); // 让 MIDI 试听持续播放
+                    }
+                });
+                u.set_status(format!("MIDI 试听：{} ({} 音符)", nm, notes).into());
+            }
+            if let Some(ref mut m) = *mx.borrow_mut() {
+                let total = m.total_sec;
+                // 播放中：从 sink 读真实位置；播完：检测并停在末尾（竖线保持在最右）
+                if m.playing {
+                    if let Some(first) = m.sinks.iter().flatten().next() {
+                        if first.empty() {
+                            // 播完：停到末尾，播放头不消失
+                            m.playing = false;
+                            *slock(&ph) = total;
+                        } else {
+                            *slock(&ph) = first.get_pos().as_secs_f64();
+                        }
+                    }
+                }
+                let pos = *slock(&ph);
+                u.set_play_pos(if total > 0.0 { (pos / total).clamp(0.0, 1.0) as f32 } else { 0.0 });
+                u.set_play_sec(pos as f32);
+                u.set_is_playing(m.playing);
+                u.set_play_time(format!("{} / {}", fmt_time(pos), fmt_time(total)).into());
+                // 卷帘跟随播放：播放头接近窗口右边缘(80%)时自动把窗口往前推
+                if u.get_roll_follow_on() {
+                    let vs = u.get_roll_span() as f64;
+                    let cur = u.get_roll_start() as f64;
+                    if pos > cur + vs * 0.8 || pos < cur {
+                        let new_start = (pos - vs * 0.2).max(0.0);
+                        u.set_roll_start(new_start as f32);
+                    }
+                }
+            }
+        });
+        std::mem::forget(timer);
+    }
+
+    // ---- 打开 MP3 ----
+    {
+        let u = ui.clone(); let ap = audio_path.clone();
+        app.on_choose_file(move || {
+            let u = u.clone(); let ap = ap.clone();
+            guard("choose", move || {
+                let ub = u.clone(); let ab = ap.clone();
+                spawn_task(
+                    move || Command::new("sh").arg("-c").arg("osascript -e 'tell application \"System Events\" to activate' -e 'set f to choose file' -e 'return POSIX path of f' 2>/dev/null").output().ok(),
+                    move |r| if let Some(o) = r { if o.status.success() {
+                        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !p.is_empty() { *slock(&ab) = p.clone();
+                            let fname = std::path::Path::new(&p).file_name().map(|s|s.to_string_lossy().to_string()).unwrap_or(p.clone());
+                            if let Some(u)=ub.upgrade(){u.set_audio_path(p.into());u.set_audio_name(fname.into());u.set_status("已选择音频，可开始提取".into());} }
+                    }},
+                );
+            });
+        });
+    }
+    { let m = model.clone(); app.on_set_model(move |i| guard("sm", || { *slock(&m) = i; })); }
+    { let f = format.clone(); app.on_set_format(move |i| guard("sf", || { *slock(&f) = match i {1=>"wav",2=>"mp3",_=>"flac"}.into(); })); }
+    { let u = ui.clone(); app.on_set_view(move |m| guard("sv", || if let Some(u)=u.upgrade(){u.set_view_mode(m);})); }
+
+    // ---- 提取 ----
+    {
+        let u = ui.clone(); let ap = audio_path.clone(); let od = outdir.clone();
+        let model = model.clone(); let format = format.clone();
+        let names = names.clone(); let paths = paths.clone();
+        let mx = mixer.clone(); let pmix_outer = pending_mix.clone();
+        app.on_extract(move || {
+            let u = u.clone(); let ap = ap.clone(); let od = od.clone(); let model = model.clone(); let format = format.clone();
+            let names = names.clone(); let paths = paths.clone(); let mx = mx.clone(); let pmix_outer = pmix_outer.clone();
+            guard("extract", move || {
+                let audio = slock(&ap).clone();
+                if audio.is_empty() { if let Some(u)=u.upgrade(){u.set_status("请先选择 MP3".into());} return; }
+                let fmt = slock(&format).clone();
+                let mdl = "6s";  // 固定全 6 轨，无需选择
+                let midi_on = u.upgrade().map(|x| x.get_midi_on()).unwrap_or(false);
+                let stem = PathBuf::from(&audio).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let out = format!("output/stems/{}", stem);
+                if let Some(u)=u.upgrade(){u.set_busy(true);u.set_progress(0.0);u.set_status("准备中…".into());}
+                // 清空旧混音
+                if let Some(m) = mx.borrow_mut().as_mut() { for s in m.sinks.iter().flatten(){s.stop();} m.playing=false; }
+                *mx.borrow_mut() = None;
+                let payload = serde_json::json!({"audio":audio,"outdir":out,"model":mdl,"format":fmt,"midi":midi_on,"shifts":1});
+                let ub = u.clone(); let odb = od.clone(); let nb = names.clone(); let pb = paths.clone();
+                let up = u.clone(); let pmix = pmix_outer.clone();
+                spawn_task(
+                    move || {
+                        let cb = up.clone();
+                        let prog = move |pct:i32,msg:String| { let u=cb.clone();
+                            let _ = slint::invoke_from_event_loop(move || if let Some(u)=u.upgrade(){
+                                u.set_progress(pct as f32 / 100.0);  // 浮点！从左往右
+                                u.set_status(format!("{}  {}%", msg, pct).into());
+                            });
+                        };
+                        let r = call_backend("separate", payload, Some(prog));
+                        if !r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false) { return (r, serde_json::json!({}), serde_json::json!({})); }
+                        let od = r["outdir"].as_str().unwrap_or("").to_string();
+                        let list = call_backend("list_stems", serde_json::json!({"dir":od}), None::<fn(i32,String)>);
+                        let nms: Vec<String> = list.get("stems").and_then(|v|v.as_array()).unwrap_or(&vec![])
+                            .iter().map(|s|s["name"].as_str().unwrap_or("").to_string()).collect();
+                        let wavs = call_backend("waveforms", serde_json::json!({"dir":od,"names":nms,"points":160}), None::<fn(i32,String)>);
+                        (r, list, wavs)
+                    },
+                    move |(r,list,wavs)| {
+                        if !r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false) {
+                            let e = r.get("error").and_then(|v|v.as_str()).unwrap_or("?");
+                            if let Some(u)=ub.upgrade(){u.set_status(format!("提取失败: {}",e).into());u.set_busy(false);u.set_progress(0.0);}
+                            return;
+                        }
+                        let od = r["outdir"].as_str().unwrap_or("").to_string();
+                        *slock(&odb) = od.clone();
+                        if let Some(b)=r.get("bpm").and_then(|v|v.as_f64()){if let Some(u)=ub.upgrade(){u.set_bpm(format!("{:.1}",b).into());}}
+                        let gmax = wavs.get("duration").and_then(|v|v.as_f64()).unwrap_or(0.0);
+                        let mut wmap: HashMap<String,Vec<f32>>=HashMap::new();
+                        if let Some(arr)=wavs.get("tracks").and_then(|v|v.as_array()){for w in arr{
+                            let nm=w["name"].as_str().unwrap_or("").to_string();
+                            let pk:Vec<f32>=w["peaks"].as_array().map(|a|a.iter().map(|x|x.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default();
+                            wmap.insert(nm,pk);
+                        }}
+                        let mut rows=Vec::new();let mut nms=Vec::new();let mut pths=Vec::new();
+                        if let Some(arr)=list.get("stems").and_then(|v|v.as_array()){for s in arr{
+                            let name=s["name"].as_str().unwrap_or("").to_string();
+                            let hm=s.get("mid").and_then(|v|v.as_str()).map(|x|!x.is_empty()).unwrap_or(false);
+                            let peaks=wmap.get(&name).cloned().unwrap_or_default();
+                            // 优先 wav：rodio 的 flac/mp3 解码器不支持 seek，只有 wav 可跳转/重播
+                            let mut pf=String::new();for ext in ["wav","flac","mp3"]{let p=format!("{}/{}.{}",od,name,ext);if PathBuf::from(&p).exists(){pf=p;break;}}
+                            rows.push(WaveTrack{name:name.clone().into(),cn:s["cn"].as_str().unwrap_or(&name).into(),
+                                notes:s["notes"].as_i64().unwrap_or(0) as i32,duration:s["duration"].as_f64().unwrap_or(0.0) as f32,
+                                has_midi:hm,peaks:slint::ModelRc::new(slint::VecModel::from(peaks)),volume:1.0,pan:0.0,muted:false,solo:false,note_busy:false,note_pct:0});
+                            nms.push(name);pths.push(pf);
+                        }}
+                        let cnt=nms.len();
+                        *slock(&nb)=nms.clone();*slock(&pb)=pths.clone();
+                        // 通知 Timer 构建混音器（done 线程只碰 Send 数据）
+                        *slock(&pmix)=Some((pths.clone(), gmax));
+                        if let Some(u)=ub.upgrade(){
+                            u.set_tracks(slint::ModelRc::new(slint::VecModel::from(rows)));
+                            u.set_progress(1.0);u.set_duration(fmt_time(gmax).into());u.set_total_sec(gmax as f32);
+                            u.set_play_time(format!("0:00 / {}",fmt_time(gmax)).into());
+                            u.set_status(format!("提取完成，共 {} 条音轨",cnt).into());u.set_busy(false);
+                            // 提取完成不自动播放：显式归零播放状态
+                            u.set_is_playing(false);u.set_play_pos(0.0);u.set_play_sec(0.0);
+                        }
+                    },
+                );
+            });
+        });
+    }
+
+    // ---- 播放 / 停止 / seek ----
+    // 播放头独立于 sink：竖线常显、点击任意位置都能定位并重播。
+    { let mx=mixer.clone(); let ph=playhead.clone(); app.on_playpause(move || guard("playpause", || {
+        let ph=ph.clone();
+        if let Some(ref mut m)=*mx.borrow_mut(){
+            let at_end = { let h=*slock(&ph); h >= m.total_sec - 0.3 || m.total_sec <= 0.0 };
+            let ended = m.sinks.iter().flatten().next().map(|s|s.empty()).unwrap_or(true);
+            if at_end || ended {
+                // 播完（或已在末尾）→ 从头重播
+                *slock(&ph)=0.0;
+                rebuild_mixer(m, Duration::ZERO, true);
+            } else {
+                let p=!m.playing; for s in m.sinks.iter().flatten(){if p{s.play();}else{s.pause();}} m.playing=p;
+            }
+        }
+    })); }
+    { let mx=mixer.clone(); let ph=playhead.clone(); app.on_stop(move || guard("stop", || {
+        let ph=ph.clone(); *slock(&ph)=0.0;
+        if let Some(ref mut m)=*mx.borrow_mut(){ rebuild_mixer(m, Duration::ZERO, false); m.playing=false; }
+    })); }
+    { let u=ui.clone(); let mx=mixer.clone(); let ph=playhead.clone(); app.on_seek(move |frac| guard("seek", || {
+        let ph=ph.clone();
+        if let Some(ref mut m)=*mx.borrow_mut(){if m.total_sec>0.0{
+            let sec=(frac as f64*m.total_sec).clamp(0.0,m.total_sec);
+            *slock(&ph)=sec;                       // 播放头立刻更新 → 竖线立刻到位
+            rebuild_mixer(m, Duration::from_secs_f64(sec), m.playing);  // 重建到该位置
+        }}
+        let _=&u;
+    })); }
+
+    // ---- 静音 / 音量 ----
+    { let u=ui.clone(); let names=names.clone(); let mx_o=mixer.clone();
+      app.on_toggle_mute(move |idx| {
+        let u=u.clone();let names=names.clone();let mx=mx_o.clone();
+        guard("mute", move || {
+            let i=idx as usize;
+            let new_muted = if let Some(ref mut m)=*mx.borrow_mut(){
+                if i>=m.muted.len(){return;}
+                m.muted[i]=!m.muted[i];
+                *slock(&m.vols[i])=if m.muted[i]{0.0}else{1.0};
+                let was=m.playing;
+                let pos=m.sinks.iter().flatten().next().map(|s|s.get_pos()).unwrap_or(Duration::ZERO);
+                rebuild_mixer(m,pos,was);
+                m.muted[i]
+            } else {return};
+            if let Some(u)=u.upgrade(){let mut tr=u.get_tracks();if let Some(mut r)=tr.row_data(i){r.muted=new_muted;tr.set_row_data(i,r);}}
+        });
+      });
+    }
+    // ---- 独奏（S）：只播 solo 的轨 ----
+    { let u=ui.clone(); let mx_o=mixer.clone();
+      app.on_toggle_solo(move |idx| {
+        let u=u.clone();let mx=mx_o.clone();
+        guard("solo", move || {
+            let i=idx as usize;
+            let new_solo = if let Some(ref mut m)=*mx.borrow_mut(){
+                if i>=m.solo.len(){return;}
+                m.solo[i]=!m.solo[i];
+                let was=m.playing;
+                let pos=m.sinks.iter().flatten().next().map(|s|s.get_pos()).unwrap_or(Duration::ZERO);
+                rebuild_mixer(m,pos,was);
+                m.solo[i]
+            } else {return};
+            if let Some(u)=u.upgrade(){let mut tr=u.get_tracks();if let Some(mut r)=tr.row_data(i){r.solo=new_solo;tr.set_row_data(i,r);}}
+        });
+      });
+    }
+    { let u=ui.clone(); let mx_o=mixer.clone(); app.on_set_volume(move |idx,v| {
+        let u=u.clone();let mx=mx_o.clone();
+        guard("vol", move || {
+            if let Some(ref m)=*mx.borrow(){let i=idx as usize;if i<m.vols.len()&&!m.muted[i]{*slock(&m.vols[i])=v;}}
+            if let Some(u)=u.upgrade(){let mut tr=u.get_tracks();if let Some(mut r)=tr.row_data(idx as usize){r.volume=v;tr.set_row_data(idx as usize,r);}}
+        });
+      });
+    }
+    // ---- 声像 pan (-1..1) ----
+    { let u=ui.clone(); let mx_o=mixer.clone(); app.on_set_pan(move |idx,p| {
+        let u=u.clone();let mx=mx_o.clone();
+        guard("pan", move || {
+            if let Some(ref m)=*mx.borrow(){let i=idx as usize;if i<m.pans.len(){*slock(&m.pans[i])=p;}}
+            if let Some(u)=u.upgrade(){let mut tr=u.get_tracks();if let Some(mut r)=tr.row_data(idx as usize){r.pan=p;tr.set_row_data(idx as usize,r);}}
+        });
+      });
+    }
+
+    // ---- 查看 MIDI 卷帘（mid 不存在时后端现场转录该轨）----
+    { let od=outdir.clone();let names=names.clone();let u=ui.clone();let paths=paths.clone();
+      app.on_view(move |idx| {
+        let od=od.clone();let names=names.clone();let u=u.clone();let paths=paths.clone();
+        guard("view", move || {
+            let dir=slock(&od).clone();let name=slock(&names).get(idx as usize).cloned().unwrap_or_default();
+            let mid=format!("{}/{}.mid",dir,name);
+            // audio 路径：优先 paths[idx]，若文件不存在则在 dir 下按 wav/flac/mp3 现场找（兜底）
+            let mut audio=slock(&paths).get(idx as usize).cloned().unwrap_or_default();
+            if !PathBuf::from(&audio).exists() {
+                audio = String::new();
+                for ext in ["wav","flac","mp3"] { let p=format!("{}/{}.{}",dir,name,ext); if PathBuf::from(&p).exists(){audio=p;break;} }
+            }
+            // 标记该轨为转录中（按 idx，独立显示）
+            if let Some(u)=u.upgrade(){
+                u.set_status("音符：读取/转录中…".into());
+                let mut tr=u.get_tracks();
+                if let Some(mut row)=tr.row_data(idx as usize){row.note_busy=true;row.note_pct=0;tr.set_row_data(idx as usize,row);}
+            }
+            let ub=u.clone();let nm=name.clone();let upb=u.clone();
+            let idx_i = idx as usize;
+            spawn_task(
+                move || {
+                    let cb=move |pct:i32,msg:String|{ let pu=upb.clone();
+                        let _=slint::invoke_from_event_loop(move || if let Some(u)=pu.upgrade(){
+                            let mut tr=u.get_tracks();
+                            if let Some(mut row)=tr.row_data(idx_i){row.note_pct=pct;tr.set_row_data(idx_i,row);}
+                            u.set_status(format!("音符：{} {}%",msg,pct).into());
+                        });
+                    };
+                    call_backend("view_midi",serde_json::json!({"midi":mid,"audio":audio}),Some(cb))
+                },
+                move |r| {
+                    let mut boxes=Vec::new();
+                    if let Some(arr)=r.get("notes").and_then(|v|v.as_array()){
+                        // 按实际出现的音高种类分行：每个不同 pitch 占一行，铺满卷帘高度。
+                        let mut pitches: Vec<f64> = arr.iter().map(|n| n["pitch"].as_f64().unwrap_or(60.0)).collect();
+                        pitches.sort_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        pitches.dedup();
+                        let nrows = pitches.len().max(1);
+                        let row_h = 1.0 / nrows as f64;  // 每行高度（归一化）
+                        let tmax=arr.iter().map(|n|n["end"].as_f64().unwrap_or(0.0)).fold(0.0f64,|a,b|a.max(b)).max(1.0);
+                        for n in arr{
+                            let st=n["start"].as_f64().unwrap_or(0.0);let en=n["end"].as_f64().unwrap_or(0.0);
+                            let pitch=n["pitch"].as_f64().unwrap_or(60.0);
+                            // 行号：高音在上（行号小），低音在下
+                            let ri = pitches.iter().position(|p| (*p - pitch).abs() < 0.5).unwrap_or(0);
+                            let y = ri as f64 * row_h + row_h * 0.12;  // 行内留 12% 上边距
+                            boxes.push(NoteBox{x:(st/tmax).clamp(0.0,1.0) as f32,y:y.clamp(0.0,1.0) as f32,
+                                w:((en-st).max(0.3)/tmax).clamp(0.0,1.0) as f32,h:(row_h*0.76).clamp(0.0,1.0) as f32,
+                                vel:(n["vel"].as_f64().unwrap_or(100.0)/127.0) as f32,pitch:pitch as f32,start:st as f32,end:en as f32});
+                        }
+                    }
+                    if let Some(u)=ub.upgrade(){
+                        let ok = r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false);
+                        let cnt = boxes.len();
+                        if ok && cnt > 0 {
+                            u.set_status(format!("音符已就绪：{} 个（点播放，卷帘会跟随）", cnt).into());
+                        } else {
+                            let err = r.get("error").and_then(|v|v.as_str()).unwrap_or("转录失败");
+                            u.set_status(format!("音符读取失败: {}", err).into());
+                        }
+                        let mut tr=u.get_tracks();
+                        if let Some(mut row)=tr.row_data(idx_i){row.note_busy=false;if ok&&cnt>0{row.has_midi=true;}tr.set_row_data(idx_i,row);}
+                        u.set_midi_title(format!("MIDI: {} ({} 音符)",nm,cnt).into());
+                        u.set_notes(slint::ModelRc::new(slint::VecModel::from(boxes)));u.invoke_set_view(1);}
+                },
+            );
+        });
+      });
+    }
+
+    // ---- 卷帘窗口 ----
+    { let u=ui.clone(); app.on_roll_seek(move |f| guard("rs", || if let Some(u)=u.upgrade(){
+        u.set_play_sec((u.get_roll_start() as f64 + f as f64*u.get_roll_span() as f64).max(0.0) as f32);})); }
+    { let u=ui.clone(); app.on_roll_zoom(move |d| guard("rz", || if let Some(u)=u.upgrade(){
+        let ls=[5.0f32,10.0,20.0,40.0,80.0];let cur=u.get_roll_span();
+        let mut i=ls.iter().position(|x|*x>=cur-0.5).unwrap_or(2);i=(i as i32+d).clamp(0,4) as usize;u.set_roll_span(ls[i]);})); }
+    { let u=ui.clone(); app.on_roll_follow(move |on| guard("rf", || if let Some(u)=u.upgrade(){
+        u.set_roll_follow_on(on);
+        if on { u.set_roll_start((u.get_play_sec()-u.get_roll_span()*0.25).max(0.0)); }
+    })); }
+
+    // ---- 导出弹框：每轨四格式 + 合并轨四格式 ----
+    { let u=ui.clone(); let er=export_rows.clone();
+      app.on_open_export(move || guard("open_export", || {
+        let tracks = u.upgrade().map(|x| x.get_tracks()).unwrap_or_default();
+        er.clear();
+        for i in 0..tracks.row_count() {
+            if let Some(t) = tracks.row_data(i) {
+                er.push(ExportRow {
+                    name: t.name, cn: t.cn, sel: true,
+                    wav: true, flac: true, mp3: true, midi: t.has_midi,
+                });
+            }
+        }
+        // 合并默认关，格式默认 wav+MIDI
+        if let Some(u)=u.upgrade(){
+            u.set_export_merge_on(false);
+            u.set_export_merge_wav(false); u.set_export_merge_flac(false);
+            u.set_export_merge_mp3(false); u.set_export_merge_midi(true);
+            u.set_show_export(true);
+        }
+      }));
+    }
+    { let er=export_rows.clone();
+      app.on_export_toggle_sel(move |idx| guard("esel", || {
+        let i=idx as usize;
+        if let Some(mut r)=er.row_data(i){r.sel=!r.sel;er.set_row_data(i,r);}
+      }));
+    }
+    { let er=export_rows.clone();
+      app.on_export_toggle_fmt(move |idx, f| guard("efmt", || {
+        let i=idx as usize;
+        if let Some(mut r)=er.row_data(i){
+            match f { 0=>r.wav=!r.wav, 1=>r.flac=!r.flac, 2=>r.mp3=!r.mp3, 3=>r.midi=!r.midi, _=>{} }
+            er.set_row_data(i,r);
+        }
+      }));
+    }
+    { let er=export_rows.clone();
+      app.on_export_all(move |on| guard("eall", || {
+        for i in 0..er.row_count(){if let Some(mut r)=er.row_data(i){r.sel=on;er.set_row_data(i,r);}}
+      }));
+    }
+    { let u=ui.clone(); app.on_export_set_merge_on(move |on| guard("emon", || {
+        if let Some(u)=u.upgrade(){u.set_export_merge_on(on);}
+    })); }
+    { let u=ui.clone(); app.on_export_set_merge_fmt(move |f| guard("emfmt", || {
+        if let Some(u)=u.upgrade(){
+            match f { 0=>u.set_export_merge_wav(!u.get_export_merge_wav()),
+                      1=>u.set_export_merge_flac(!u.get_export_merge_flac()),
+                      2=>u.set_export_merge_mp3(!u.get_export_merge_mp3()),
+                      3=>u.set_export_merge_midi(!u.get_export_merge_midi()), _=>{} }
+        }
+    })); }
+    { let u=ui.clone(); app.on_export_cancel(move || guard("ecancel", || {
+        if let Some(u)=u.upgrade(){u.set_show_export(false);}
+    })); }
+    { let u=ui.clone(); let od=outdir.clone(); let er=export_rows.clone();
+      app.on_export_confirm(move || guard("econfirm", || {
+        // 从弹框 model 组装 rows（只导出 sel 的轨）
+        let mut rows=Vec::new(); let mut any=false;
+        for i in 0..er.row_count() {
+            if let Some(r)=er.row_data(i) {
+                if !r.sel { continue; }
+                any = true;
+                rows.push(serde_json::json!({"name":r.name.to_string(),"wav":r.wav,"flac":r.flac,"mp3":r.mp3,"midi":r.midi}));
+            }
+        }
+        if !any { if let Some(u)=u.upgrade(){u.set_status("请先勾选要导出的音轨".into());} return; }
+        let dir=slock(&od).clone();
+        let mut merge=serde_json::json!({"on":false});
+        if let Some(u)=u.upgrade() {
+            let on=u.get_export_merge_on();
+            merge=serde_json::json!({"on":on,"wav":u.get_export_merge_wav(),"flac":u.get_export_merge_flac(),
+                "mp3":u.get_export_merge_mp3(),"midi":u.get_export_merge_midi()});
+            u.set_show_export(false);
+            u.set_status("导出中…".into());
+        }
+        let payload=serde_json::json!({"dir":dir,"rows":rows,"merge":merge});
+        let up=u.clone(); let up2=u.clone();
+        spawn_task(
+            move || {
+                let cb=up.clone();
+                let prog=move |pct:i32,msg:String|{let u=cb.clone();
+                    let _=slint::invoke_from_event_loop(move || if let Some(u)=u.upgrade(){
+                        u.set_status(format!("{}  {}%",msg,pct).into());
+                    });
+                };
+                call_backend("export", payload, Some(prog))
+            },
+            move |r| if let Some(u)=up2.upgrade(){
+                if r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false){
+                    let outdir=r["outdir"].as_str().unwrap_or("");
+                    let cnt=r["count"].as_i64().unwrap_or(0);
+                    u.set_status(format!("导出完成 {} 个文件 → {}",cnt,outdir).into());
+                }else{
+                    let e=r.get("error").and_then(|v|v.as_str()).unwrap_or("?");
+                    u.set_status(format!("导出失败: {}",e).into());
+                }
+            },
+        );
+      }));
+    }
+
+    // ---- 音轨更多菜单：App 层浮层，读取 menu-idx 执行重命名/复制/删除 ----
+    { let u=ui.clone(); let ri=rename_idx.clone();
+      app.on_open_track_menu(move |idx, mx, my| guard("menu_open", || {
+        *slock(&ri)=idx as usize;
+        if let Some(u)=u.upgrade(){
+            let tr=u.get_tracks();
+            let nm=tr.row_data(idx as usize).map(|r|r.cn.to_string()).unwrap_or_default();
+            let hm=tr.row_data(idx as usize).map(|r|r.has_midi).unwrap_or(false);
+            u.set_track_menu_name(nm.into()); u.set_track_menu_has_midi(hm);
+            u.set_menu_x(mx); u.set_menu_y(my);   // 菜单跟着按钮弹
+            u.set_track_menu_idx(idx); u.set_show_track_menu(true);
+        }
+      })); }
+    { let u=ui.clone(); app.on_close_track_menu(move || guard("menu_close", || if let Some(u)=u.upgrade(){u.set_show_track_menu(false);})); }
+    { let u=ui.clone(); let ri=rename_idx.clone();
+      app.on_menu_rename(move || guard("menu_rn", || {
+        let idx=*slock(&ri);
+        if let Some(u)=u.upgrade(){
+            u.set_show_track_menu(false);
+            let cur=u.get_tracks().row_data(idx).map(|r|r.cn.to_string()).unwrap_or_default();
+            u.set_rename_text(cur.into()); u.set_show_rename(true);
+        }
+      })); }
+    { let ri=rename_idx.clone(); let uv=ui.clone();
+      app.on_menu_view(move || guard("menu_view", || {
+        let idx=*slock(&ri) as i32; uv.upgrade().map(|u|u.invoke_view(idx));
+      })); }
+    // 保留旧的 on_rename_track（兼容），重命名弹窗确认/取消仍在用
+    { let u=ui.clone(); let ri=rename_idx.clone();
+      app.on_rename_track(move |idx| guard("rn_open", || {
+        *slock(&ri)=idx as usize;
+        if let Some(u)=u.upgrade(){
+            let cur=u.get_tracks().row_data(idx as usize).map(|r|r.cn.to_string()).unwrap_or_default();
+            u.set_rename_text(cur.into()); u.set_show_rename(true);
+        }
+      })); }
+    { let u=ui.clone(); let ri=rename_idx.clone();
+      app.on_rename_cancel(move || guard("rn_cancel", || if let Some(u)=u.upgrade(){u.set_show_rename(false);})); }
+    { let u=ui.clone(); let ri=rename_idx.clone();
+      app.on_rename_confirm(move || guard("rn_ok", || {
+        let idx=*slock(&ri);
+        if let Some(u)=u.upgrade(){
+            let txt=u.get_rename_text().to_string();
+            let mut tr=u.get_tracks();
+            if let Some(mut r)=tr.row_data(idx){ r.cn=txt.clone().into(); tr.set_row_data(idx,r); }
+            u.set_show_rename(false); u.set_status(format!("已重命名为 {}",txt).into());
+        }
+      })); }
+    // 复制音轨：复制该轨全部格式文件为 <name>_copy，并往列表加一行
+    { let u=ui.clone(); let nm=names.clone(); let od=outdir.clone();
+      app.on_duplicate_track(move |idx| {
+        let u=u.clone(); let nm=nm.clone(); let od=od.clone();
+        guard("dup", || {
+            let dir=slock(&od).clone();
+            let name=slock(&nm).get(idx as usize).cloned().unwrap_or_default();
+            if name.is_empty(){return;}
+            let mut made=0;
+            for ext in ["wav","flac","mp3","mid"]{
+                let src=format!("{}/{}.{}",dir,name,ext);
+                let dst=format!("{}/{}_copy.{}",dir,name,ext);
+                if std::path::Path::new(&src).exists() && std::fs::copy(&src,&dst).is_ok(){made+=1;}
+            }
+            if let Some(u)=u.upgrade(){
+                let mut tr=u.get_tracks();
+                if let Some(mut r)=tr.row_data(idx as usize){
+                    r.cn=(r.cn.to_string()+" 副本").into();
+                    tr.push_row(r);
+                }
+                u.set_status(format!("已复制 {}（{} 个文件）",name,made).into());
+            }
+        });
+      }); }
+    // 删除音轨：删文件 + 从列表移除
+    { let u=ui.clone(); let nm=names.clone(); let mx=mixer.clone(); let od=outdir.clone(); let pb=paths.clone();
+      app.on_delete_track(move |idx| {
+        let u=u.clone(); let nm=nm.clone(); let mx=mx.clone(); let od=od.clone(); let pb=pb.clone();
+        guard("del", || {
+            let dir=slock(&od).clone();
+            let name=slock(&nm).get(idx as usize).cloned().unwrap_or_default();
+            if name.is_empty(){return;}
+            let mut removed=0;
+            for ext in ["wav","flac","mp3","mid"]{
+                let f=format!("{}/{}.{}",dir,name,ext);
+                if std::path::Path::new(&f).exists() && std::fs::remove_file(&f).is_ok(){removed+=1;}
+            }
+            if let Some(u)=u.upgrade(){
+                let mut tr=u.get_tracks();
+                if (idx as usize)<tr.row_count(){ tr.remove_row(idx as usize); }
+                u.set_status(format!("已删除 {}（{} 个文件，重启提取可恢复）",name,removed).into());
+            }
+            // 重建混音（剩余轨）：从 names/paths 移除对应项
+            { let mut n=slock(&nm); if (idx as usize)<n.len(){n.remove(idx as usize);} }
+            { let mut p=slock(&pb); if (idx as usize)<p.len(){p.remove(idx as usize);} }
+            if let Some(m)=mx.borrow_mut().as_mut(){
+                if (idx as usize)<m.paths.len(){m.paths.remove(idx as usize);}
+                if (idx as usize)<m.muted.len(){m.muted.remove(idx as usize);}
+                if (idx as usize)<m.solo.len(){m.solo.remove(idx as usize);}
+                if (idx as usize)<m.vols.len(){m.vols.remove(idx as usize);}
+                if (idx as usize)<m.pans.len(){m.pans.remove(idx as usize);}
+                rebuild_mixer(m, Duration::ZERO, false);
+            }
+        });
+      }); }
+
+    // 菜单里的「复制音轨」：读 menu-idx，复用复制逻辑
+    { let u=ui.clone(); let ri=rename_idx.clone(); let nm2=names.clone(); let od2=outdir.clone();
+      app.on_menu_duplicate(move || guard("menu_dup", || {
+        let idx=*slock(&ri);
+        if let Some(u)=u.upgrade(){ u.set_show_track_menu(false); }
+        let dir=slock(&od2).clone();
+        let name=slock(&nm2).get(idx).cloned().unwrap_or_default();
+        if name.is_empty(){return;}
+        let mut made=0;
+        for ext in ["wav","flac","mp3","mid"]{
+            let src=format!("{}/{}.{}",dir,name,ext);
+            let dst=format!("{}/{}_copy.{}",dir,name,ext);
+            if std::path::Path::new(&src).exists() && std::fs::copy(&src,&dst).is_ok(){made+=1;}
+        }
+        if let Some(u)=u.upgrade(){
+            let mut tr=u.get_tracks();
+            if let Some(mut r)=tr.row_data(idx){ r.cn=(r.cn.to_string()+" 副本").into(); tr.push_row(r); }
+            u.set_status(format!("已复制 {}（{} 个文件）",name,made).into());
+        }
+      })); }
+    // 菜单里的「删除音轨」：读 menu-idx，复用删除逻辑
+    { let u=ui.clone(); let ri=rename_idx.clone(); let nm2=names.clone(); let od2=outdir.clone(); let mx2=mixer.clone(); let pb2=paths.clone();
+      app.on_menu_delete(move || guard("menu_del", || {
+        let idx=*slock(&ri);
+        if let Some(u)=u.upgrade(){ u.set_show_track_menu(false); }
+        let dir=slock(&od2).clone();
+        let name=slock(&nm2).get(idx).cloned().unwrap_or_default();
+        if name.is_empty(){return;}
+        let mut removed=0;
+        for ext in ["wav","flac","mp3","mid"]{
+            let f=format!("{}/{}.{}",dir,name,ext);
+            if std::path::Path::new(&f).exists() && std::fs::remove_file(&f).is_ok(){removed+=1;}
+        }
+        if let Some(u)=u.upgrade(){
+            let mut tr=u.get_tracks();
+            if idx<tr.row_count(){ tr.remove_row(idx); }
+            u.set_status(format!("已删除 {}（{} 个文件，重启提取可恢复）",name,removed).into());
+        }
+        { let mut n=slock(&nm2); if idx<n.len(){n.remove(idx);} }
+        { let mut p=slock(&pb2); if idx<p.len(){p.remove(idx);} }
+        if let Some(m)=mx2.borrow_mut().as_mut(){
+            if idx<m.paths.len(){m.paths.remove(idx);}
+            if idx<m.muted.len(){m.muted.remove(idx);}
+            if idx<m.solo.len(){m.solo.remove(idx);}
+            if idx<m.vols.len(){m.vols.remove(idx);}
+            if idx<m.pans.len(){m.pans.remove(idx);}
+            rebuild_mixer(m, Duration::ZERO, false);
+        }
+      })); }
+
+    // ---- 拍号弹框 ----
+    { let u=ui.clone(); app.on_open_timesig(move || guard("ots", || if let Some(u)=u.upgrade(){u.set_show_timesig(true);})); }
+    { let u=ui.clone(); app.on_close_timesig(move || guard("cts", || if let Some(u)=u.upgrade(){u.set_show_timesig(false);})); }
+    { let u=ui.clone(); app.on_set_timesig(move |s| guard("sts", || if let Some(u)=u.upgrade(){
+        u.set_status(format!("拍号已设为 {}", s).into());
+        u.set_time_signature(s); u.set_show_timesig(false);
+    })); }
+    // ---- BPM 弹框 ----
+    { let u=ui.clone(); app.on_open_tempo(move || guard("otp", || if let Some(u)=u.upgrade(){
+        let cur = u.get_bpm_value();
+        u.set_bpm_value(if cur > 0.0 { cur } else { 120.0 });
+        u.set_show_tempo(true);
+    })); }
+    { let u=ui.clone(); app.on_close_tempo(move || guard("ctp", || if let Some(u)=u.upgrade(){u.set_show_tempo(false);})); }
+    { let u=ui.clone(); app.on_bpm_delta(move |d| guard("bd", || if let Some(u)=u.upgrade(){
+        let v = (u.get_bpm_value() + d as f32).max(20.0).min(400.0);
+        u.set_bpm_value(v);
+    })); }
+    { let u=ui.clone(); let od=outdir.clone();
+      app.on_bpm_apply(move |_apply_all| {
+        let u=u.clone(); let od=od.clone();
+        guard("bpm_apply", || {
+            let bpm = u.upgrade().map(|x| x.get_bpm_value()).unwrap_or(120.0);
+            let dir = slock(&od).clone();
+            if let Some(x)=u.upgrade(){ x.set_show_tempo(false); x.set_bpm(format!("{:.1}", bpm).into()); }
+            if dir.is_empty() { if let Some(x)=u.upgrade(){x.set_status("未提取音轨，速度仅作显示".into());} return; }
+            let old = u.upgrade().map(|x| x.get_bpm()).unwrap_or_default().replace(" BPM","").trim().parse::<f64>().unwrap_or(bpm as f64);
+            let payload = serde_json::json!({"dir":dir,"bpm":bpm,"apply_all":_apply_all,"old_bpm":old});
+            spawn_task(
+                move || call_backend("set_tempo", payload, None::<fn(i32,String)>),
+                move |r| if let Some(x)=u.upgrade(){
+                    if r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false) {
+                        x.set_status(format!("速度已设为 {:.1} BPM", bpm).into());
+                    } else {
+                        x.set_status(format!("速度修改失败: {}", r.get("error").and_then(|v|v.as_str()).unwrap_or("?")).into());
+                    }
+                },
+            );
+        });
+      });
+    }
+
+    app.run().unwrap();
+}

@@ -1,0 +1,579 @@
+import { Button, ComboBox, ScrollView, Slider, CheckBox, LineEdit } from "std-widgets.slint";
+
+export struct NoteBox { x: float, y: float, w: float, h: float, vel: float, pitch: float, start: float, end: float, }
+export struct WaveTrack { name: string, cn: string, notes: int, duration: float, has-midi: bool, peaks: [float], volume: float, pan: float, muted: bool, solo: bool, note-busy: bool, note-pct: int, }
+
+component Btn inherits Button { height: 28px; }
+
+// 音量滑块：自定义，刻度从左 0 到右 1，圆形浮标可拖
+component VolumeSlider inherits Rectangle {
+    in-out property <float> value;  // 0..1
+    callback changed(float);
+    property <bool> dragging: false;
+    property <length> knob-w: 14px;
+    height: 20px;
+    // 轨道：整条可用宽度（左右各留半个浮标，使浮标不越界）
+    bar := Rectangle {
+        x: root.knob-w / 2; y: (parent.height - 6px) / 2;
+        width: parent.width - root.knob-w; height: 6px;
+        background: #0f1119; border-radius: 3px;
+        Rectangle { x: 0; width: bar.width * root.value; height: 6px; background: #4dd0c1; border-radius: 3px; }
+    }
+    // 浮标：x = 轨道起点 + 比例 * 轨道宽 - 半个浮标
+    Rectangle {
+        x: bar.x + bar.width * root.value - root.knob-w / 2;
+        y: (parent.height - root.knob-w) / 2;
+        width: root.knob-w; height: root.knob-w; border-radius: root.knob-w / 2;
+        background: #e8ebf2; border-width: 2px; border-color: #4dd0c1;
+    }
+    TouchArea {
+        x: bar.x; width: bar.width; y: 0; height: 100%;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.dragging = true; root.changed(clamp(self.mouse-x / self.width, 0, 1)); }
+            else if e.kind == PointerEventKind.move && root.dragging { root.changed(clamp(self.mouse-x / self.width, 0, 1)); }
+            else if e.kind == PointerEventKind.up { root.dragging = false; }
+        }
+    }
+}
+
+// 播放进度条：从左 0 到右 1，白色浮标可拖、可点击定位
+component SeekBar inherits Rectangle {
+    in-out property <float> pos: 0;  // 0..1
+    in property <bool> enabled: true;
+    callback seek(float);
+    property <bool> dragging: false;
+    property <length> knob-w: 12px;
+    height: 18px;
+    bar := Rectangle {
+        x: root.knob-w / 2; y: (parent.height - 6px) / 2;
+        width: parent.width - root.knob-w; height: 6px;
+        background: #0a0c12; border-radius: 3px;
+        Rectangle { x: 0; width: bar.width * root.pos; height: 6px; background: #4dd0c1; border-radius: 3px; }
+    }
+    Rectangle {
+        x: bar.x + bar.width * root.pos - root.knob-w / 2;
+        y: (parent.height - root.knob-w) / 2;
+        width: root.knob-w; height: root.knob-w; border-radius: root.knob-w / 2;
+        background: #e8ebf2; border-width: 2px; border-color: #4dd0c1;
+        opacity: root.enabled ? 1 : 0.35;
+    }
+    TouchArea {
+        x: bar.x; width: bar.width; y: 0; height: 100%;
+        enabled: root.enabled;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.dragging = true; root.seek(clamp(self.mouse-x / self.width, 0, 1)); }
+            else if e.kind == PointerEventKind.move && root.dragging { root.seek(clamp(self.mouse-x / self.width, 0, 1)); }
+            else if e.kind == PointerEventKind.up { root.dragging = false; }
+        }
+    }
+}
+
+// 声像滑块：自定义，左 -1 到右 1，中间 0
+component PanSlider inherits Rectangle {
+    in-out property <float> pan: 0;  // -1..1
+    callback changed(float);
+    property <bool> dragging: false;
+    property <length> knob-w: 12px;
+    height: 20px;
+    bar := Rectangle {
+        x: root.knob-w / 2; y: (parent.height - 4px) / 2;
+        width: parent.width - root.knob-w; height: 4px;
+        background: #2a3042; border-radius: 2px;
+    }
+    Rectangle { x: bar.x + bar.width / 2 - 1px; y: bar.y - 2px; width: 2px; height: 8px; background: #5a6276; }
+    Rectangle {
+        x: bar.x + bar.width * ((root.pan + 1) / 2) - root.knob-w / 2;
+        y: (parent.height - root.knob-w) / 2;
+        width: root.knob-w; height: root.knob-w; border-radius: root.knob-w / 2;
+        background: #7c6cff; border-width: 1px; border-color: #a99dff;
+    }
+    TouchArea {
+        x: bar.x; width: bar.width; y: 0; height: 100%;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.dragging = true; root.changed(clamp(self.mouse-x / self.width, 0, 1) * 2 - 1); }
+            else if e.kind == PointerEventKind.move && root.dragging { root.changed(clamp(self.mouse-x / self.width, 0, 1) * 2 - 1); }
+            else if e.kind == PointerEventKind.up { root.dragging = false; }
+        }
+    }
+}
+
+// 矢量喇叭图标（点亮=有声，划线=静音），避免 emoji 渲染成方块
+component SpeakerIcon inherits Rectangle {
+    in property <bool> muted: false;
+    width: 20px; height: 20px;
+    Path {
+        // 喇叭主体 + 声波
+        commands: "M3 8 L7 8 L11 4 L11 16 L7 12 L3 12 Z M14 7 Q16 10 14 13 M16 5 Q19 10 16 15";
+        stroke: root.muted ? #5a6276 : #9aa3b8;
+        stroke-width: 1.4px;
+        fill: root.muted ? #3a4054 : #4dd0c1;
+        viewbox-width: 20; viewbox-height: 20;
+    }
+    if root.muted: Path {
+        commands: "M2 3 L18 17";
+        stroke: #ff6b7a; stroke-width: 1.6px;
+        viewbox-width: 20; viewbox-height: 20;
+    }
+}
+
+global Palette {
+    public pure function note-color(pitch: float) -> color { return Colors.hsv(Math.mod(pitch * 27deg, 360deg), 0.72, 1.0); }
+}
+
+// ── 钢琴卷帘 ──
+component PianoRoll inherits Rectangle {
+    in property <[NoteBox]> notes; in property <float> play-sec; in property <float> total-sec;
+    in property <float> view-start; in property <float> view-span; in property <bool> empty-msg;
+    callback seek(float);
+    background: #0a0c12; border-radius: 6px; clip: true;
+    Rectangle { x: 0; width: 40px; height: 100%; background: #141822; }
+    notes-area := Rectangle {
+        x: 40px; width: parent.width - 40px; height: 100%;
+        for i in 17: Rectangle { x: i * (parent.width / 16); width: 1px; height: 100%; background: Math.mod(i, 4) == 0 ? #2a3042 : #181d2a; }
+        for j in 13: Rectangle { y: j * (parent.height / 12); height: 1px; width: 100%; background: #1b2030; }
+        for n in root.notes: Rectangle {
+            x: notes-area.width * ((n.start - root.view-start) / root.view-span); y: notes-area.height * n.y;
+            width: max(3px, notes-area.width * ((n.end - n.start) / root.view-span)); height: max(4px, notes-area.height * n.h);
+            background: Palette.note-color(n.pitch); border-radius: 2px; border-width: 1px; border-color: rgba(255,255,255,0.18);
+            opacity: (n.end >= root.view-start && n.start <= root.view-start + root.view-span) ? (0.55 + n.vel * 0.45) : 0;
+        }
+        Rectangle { x: notes-area.width * ((root.play-sec - root.view-start) / root.view-span); width: 2px; height: 100%;
+            background: #ff5c8a; opacity: (root.play-sec >= root.view-start && root.play-sec <= root.view-start + root.view-span) ? 1 : 0; }
+        TouchArea { width: 100%; height: 100%; clicked => { root.seek(clamp(self.mouse-x / self.width, 0, 1)); } }
+    }
+    for k in 12: Rectangle { x: 0; y: (11 - k) * (parent.height / 12); width: 40px; height: parent.height / 12;
+        background: Math.mod(k,12)==1||Math.mod(k,12)==3||Math.mod(k,12)==6||Math.mod(k,12)==8||Math.mod(k,12)==10 ? #0a0c12 : #e8ebf2; border-width: 1px; border-color: #05070b; }
+    Text { text: root.empty-msg ? "点音轨的「查看音符」显示钢琴卷帘" : ""; color: #4a5163; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+// ── DAW 音轨：左侧轨道头 + 右侧波形 ──
+component DawTrack inherits Rectangle {
+    in property <WaveTrack> info; in property <int> index; in property <float> play-pos;
+    in property <length> row-height: 72px;   // 由外层按容器高度均分计算
+    callback toggle-solo(int); callback toggle-mute(int); callback set-volume(int, float);
+    callback set-pan(int, float);
+    callback seek(float); callback view(int);
+    callback open-track-menu(int, length, length);  // idx, 按钮绝对x, 按钮绝对y
+    height: root.row-height;
+    background: Math.mod(index, 2) == 0 ? #191c27 : #151822;
+    Rectangle { x: 0; y: parent.height - 1px; width: 100%; height: 1px; background: #232737; }
+    HorizontalLayout {
+        // 轨道头
+        Rectangle {
+            width: 262px; background: #1e2230;
+            HorizontalLayout { spacing: 8px; padding: 8px;
+                // 独奏 S + 静音喇叭图标（矢量）+ 更多菜单
+                VerticalLayout { spacing: 3px; width: 30px;
+                    Rectangle { height: 22px; border-radius: 4px;
+                        background: root.info.solo ? #ff9f43 : #232838;
+                        Text { text: "S"; font-size: 11px; font-weight: 700; color: root.info.solo ? #1a1d29 : #8a93a8;
+                            horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { width: 100%; height: 100%; clicked => { root.toggle-solo(root.index); } }
+                    }
+                    Rectangle { height: 20px; background: root.info.muted ? #3a2028 : #232838; border-radius: 4px;
+                        SpeakerIcon { muted: root.info.muted; }
+                        TouchArea { width: 100%; height: 100%; clicked => { root.toggle-mute(root.index); } }
+                    }
+                }
+                VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                    HorizontalLayout { spacing: 5px;
+                        Text { text: (root.index + 1) + " " + root.info.cn; font-size: 13px; font-weight: 600;
+                            color: root.info.muted ? #6f7b95 : #e6e9f2; overflow: elide; }
+                        Text { text: root.info.name; font-size: 9px; color: #5a6276; overflow: elide; horizontal-stretch: 1; }
+                        Rectangle { width: 26px; height: 22px; background: transparent;
+                            Text { text: "···"; font-size: 14px; color: #9aa3b8; horizontal-alignment: center; vertical-alignment: center; }
+                            ma := TouchArea { width: 100%; height: 100%;
+                                clicked => { root.open-track-menu(root.index, ma.absolute-position.x, ma.absolute-position.y); } }
+                        }
+                        Rectangle {
+                            width: 42px; height: 22px; border-radius: 4px;
+                            background: root.info.note-busy ? #2d6a5f : #2a2f42;
+                            Text { text: root.info.note-busy ? (root.info.note-pct + "%") : "音符"; font-size: 10px;
+                                color: root.info.note-busy ? #7ff0dc : #c9d0e0;
+                                horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { width: 100%; height: 100%; enabled: !root.info.note-busy; clicked => { root.view(root.index); } }
+                        }
+                    }
+                    // 音量推子（带浮标可拖）+ dB
+                    HorizontalLayout { spacing: 6px; height: 16px;
+                        Text { text: "音量"; font-size: 9px; color: #6f7b95; vertical-alignment: center; }
+                        VolumeSlider { value: root.info.volume; horizontal-stretch: 1;
+                            changed(v) => { root.set-volume(root.index, v); } }
+                        Text { text: root.info.volume <= 0.001 ? "-∞" : "" + Math.round(20 * Math.log(root.info.volume, 10)) + "dB"; font-size: 9px; color: #7c8aa5; width: 40px; }
+                    }
+                    // 声像 L —○— R
+                    HorizontalLayout { spacing: 6px; height: 14px;
+                        Text { text: root.info.pan < -0.05 ? "偏左" : (root.info.pan > 0.05 ? "偏右" : "居中"); font-size: 9px; color: #6f7b95; width: 28px; }
+                        Text { text: "L"; font-size: 8px; color: #5a6276; }
+                        PanSlider { pan: root.info.pan; horizontal-stretch: 1;
+                            changed(p) => { root.set-pan(root.index, p); } }
+                        Text { text: "R"; font-size: 8px; color: #5a6276; }
+                    }
+                }
+            }
+        }
+        // 波形区
+        Rectangle {
+            background: #0d0f18; clip: true;
+            HorizontalLayout { padding: 4px; spacing: 0px;
+                for p in root.info.peaks: Rectangle { horizontal-stretch: 1; vertical-stretch: 1;
+                    Rectangle { width: 2px; height: max(2px, p * parent.height); background: root.info.muted ? #3a3f52 : #7c6cff; border-radius: 1px; } }
+            }
+            Rectangle { x: parent.width * root.play-pos; width: 2px; height: 100%; background: #ff5c8a; }
+            TouchArea { width: 100%; height: 100%; clicked => { root.seek(clamp(self.mouse-x / self.width, 0, 1)); } }
+        }
+    }
+}
+
+// ── 导出弹框：每轨四格式 + 合并轨四格式 ──
+export struct ExportRow { name: string, cn: string, sel: bool, wav: bool, flac: bool, mp3: bool, midi: bool, }
+
+// 自定义勾选框（深色，避免原生 CheckBox 灰块）
+component Tick inherits Rectangle {
+    in property <bool> checked; in property <bool> enabled: true;
+    callback toggled();
+    width: 18px; height: 18px; border-radius: 4px;
+    background: root.checked ? #4dd0c1 : #0f1119;
+    border-width: 1px; border-color: root.checked ? #4dd0c1 : (root.enabled ? #5a6276 : #2f3446);
+    opacity: root.enabled ? 1.0 : 0.4;
+    Text { text: root.checked ? "✓" : ""; font-size: 12px; font-weight: 700; color: #0f1119;
+        horizontal-alignment: center; vertical-alignment: center; }
+    TouchArea { width: 100%; height: 100%; enabled: root.enabled; clicked => { root.toggled(); } }
+}
+
+component ExportDialog inherits Rectangle {
+    in property <[ExportRow]> rows;
+    in-out property <bool> merge-on;
+    in-out property <bool> merge-wav; in-out property <bool> merge-flac;
+    in-out property <bool> merge-mp3; in-out property <bool> merge-midi;
+    callback toggle-sel(int); callback toggle-fmt(int, int);
+    callback select-all(bool); callback set-merge-on(bool); callback set-merge-fmt(int);
+    callback confirm(); callback cancel();
+    x: 0; y: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.72);
+    Rectangle { width: 660px; height: min(600px, parent.height - 50px); background: #1a1d29; border-radius: 12px; border-width: 1px; border-color: #3a4054;
+        VerticalLayout { spacing: 10px; padding: 18px;
+            Text { text: "导出音轨"; font-size: 18px; font-weight: 700; color: #4dd0c1; }
+            Text { text: "勾选要导出的音轨，再勾选每轨要导出的格式"; font-size: 11px; color: #9aa3b8; wrap: word-wrap; }
+            // 表头
+            HorizontalLayout { spacing: 6px; height: 20px;
+                Rectangle { width: 18px; }
+                Text { text: "音轨"; font-size: 10px; color: #6f7b95; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: "wav"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "flac"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "mp3"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "MIDI"; font-size: 10px; color: #6f7b95; width: 34px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            ScrollView { vertical-stretch: 1;
+                VerticalLayout { spacing: 5px;
+                    for r[i] in root.rows: Rectangle { height: 34px; background: r.sel ? #25364a : #232737; border-radius: 6px;
+                        HorizontalLayout { spacing: 6px; padding: 6px;
+                            Tick { checked: r.sel; toggled => { root.toggle-sel(i); } }
+                            Text { text: r.cn + "  (" + r.name + ")"; font-size: 11px; color: r.sel ? #e6e9f2 : #9aa3b8;
+                                horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            Tick { checked: r.wav; enabled: r.sel; toggled => { root.toggle-fmt(i, 0); } }
+                            Tick { checked: r.flac; enabled: r.sel; toggled => { root.toggle-fmt(i, 1); } }
+                            Tick { checked: r.mp3; enabled: r.sel; toggled => { root.toggle-fmt(i, 2); } }
+                            Tick { checked: r.midi; enabled: r.sel; toggled => { root.toggle-fmt(i, 3); } }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout { spacing: 8px; height: 26px;
+                Btn { text: "全选"; width: 58px; clicked => { root.select-all(true); } }
+                Btn { text: "全不选"; width: 58px; clicked => { root.select-all(false); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            // 合并区
+            Rectangle { height: 76px; background: #141824; border-radius: 8px; border-width: 1px; border-color: #2f3446;
+                VerticalLayout { spacing: 6px; padding: 8px;
+                    HorizontalLayout { spacing: 6px; height: 22px;
+                        Tick { checked: root.merge-on; toggled => { root.set-merge-on(!root.merge-on); } }
+                        Text { text: "同时导出合并轨（把勾选的音轨合成一条）"; font-size: 11px; color: root.merge-on ? #4dd0c1 : #c9d0e0; vertical-alignment: center; }
+                    }
+                    HorizontalLayout { spacing: 10px; height: 20px; padding-left: 24px;
+                        Text { text: "格式"; font-size: 10px; color: #6f7b95; vertical-alignment: center; }
+                        Tick { checked: root.merge-wav; enabled: root.merge-on; toggled => { root.set-merge-fmt(0); } }
+                        Text { text: "wav"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
+                        Tick { checked: root.merge-flac; enabled: root.merge-on; toggled => { root.set-merge-fmt(1); } }
+                        Text { text: "flac"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
+                        Tick { checked: root.merge-mp3; enabled: root.merge-on; toggled => { root.set-merge-fmt(2); } }
+                        Text { text: "mp3"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
+                        Tick { checked: root.merge-midi; enabled: root.merge-on; toggled => { root.set-merge-fmt(3); } }
+                        Text { text: "MIDI"; font-size: 10px; color: #9aa3b8; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+            HorizontalLayout { spacing: 10px; height: 36px;
+                Rectangle { horizontal-stretch: 1; }
+                Btn { text: "取消"; width: 80px; clicked => { root.cancel(); } }
+                Btn { text: "导出"; width: 100px; clicked => { root.confirm(); } }
+            }
+        }
+    }
+}
+
+// ── 拍号选择弹框 ──
+component TimeSigDialog inherits Rectangle {
+    in property <string> current: "4/4";
+    callback pick(string); callback cancel();
+    x: 0; y: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.68);
+    Rectangle { width: 240px; height: 340px; background: #1a1d29; border-radius: 12px; border-width: 1px; border-color: #3a4054;
+        VerticalLayout { spacing: 6px; padding: 14px;
+            Text { text: "拍号"; font-size: 14px; font-weight: 700; color: #4dd0c1; }
+            for sig in ["2/4","3/4","4/4","5/4","6/8","7/8","12/8"]: Btn {
+                text: sig; height: 30px; checked: sig == root.current;
+                clicked => { root.pick(sig); }
+            }
+            Btn { text: "取消"; height: 28px; clicked => { root.cancel(); } }
+        }
+    }
+}
+
+// ── BPM 调整弹框 ──
+component TempoDialog inherits Rectangle {
+    in property <float> bpm; in-out property <bool> apply-all: true;
+    callback delta(float); callback confirm(); callback cancel();
+    x: 0; y: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.68);
+    Rectangle { width: 340px; height: 280px; background: #1a1d29; border-radius: 12px; border-width: 1px; border-color: #3a4054;
+        VerticalLayout { spacing: 10px; padding: 16px;
+            Text { text: "速度 / BPM"; font-size: 14px; font-weight: 700; color: #4dd0c1; }
+            HorizontalLayout { spacing: 8px; height: 40px;
+                Btn { text: "−"; width: 40px; clicked => { root.delta(-1); } }
+                Text { text: Math.round(root.bpm * 10) / 10; font-size: 22px; font-weight: 700; color: #e6e9f2; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; }
+                Btn { text: "+"; width: 40px; clicked => { root.delta(1); } }
+            }
+            Text { text: "BPM 应用范围"; font-size: 11px; color: #9aa3b8; }
+            HorizontalLayout { spacing: 8px;
+                Btn { text: "仅改工程 BPM"; checked: !root.apply-all; clicked => { root.apply-all = false; } }
+                Btn { text: "全分轨同步变速"; checked: root.apply-all; clicked => { root.apply-all = true; } }
+            }
+            Text { text: root.apply-all ? "音频位置与速度跟随工程" : "音符位置和速度不变"; font-size: 10px; color: #6f7b95; wrap: word-wrap; }
+            HorizontalLayout { spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Btn { text: "取消"; width: 70px; clicked => { root.cancel(); } }
+                Btn { text: "确定"; width: 80px; clicked => { root.confirm(); } }
+            }
+        }
+    }
+}
+
+export component App inherits Window {
+    preferred-width: 1440px; preferred-height: 900px; min-width: 1000px; min-height: 680px;
+    title: "音轨工坊 Stem Studio"; background: #0f1117; default-font-family: "PingFang SC";
+
+    in-out property <[WaveTrack]> tracks;
+    in-out property <string> audio-path; in-out property <string> audio-name: ""; in-out property <string> status: "就绪";
+    in-out property <float> progress: 0; in-out property <string> bpm: "—"; in-out property <bool> busy: false;
+    in-out property <string> midi-title: "钢琴卷帘"; in-out property <bool> midi-on: false; in-out property <[NoteBox]> notes;
+    in-out property <int> view-mode: 0; in-out property <float> roll-start: 0; in-out property <float> roll-span: 20;
+    in-out property <float> play-sec: 0; in-out property <float> play-pos: 0; in-out property <float> total-sec: 0;
+    in-out property <string> duration: "0:00"; in-out property <bool> is-playing: false; in-out property <string> play-time: "03:11.23";
+    in-out property <bool> show-export: false;
+    in-out property <[ExportRow]> export-rows;
+    in-out property <bool> export-merge-on: false;
+    in-out property <bool> export-merge-wav: false;
+    in-out property <bool> export-merge-flac: false;
+    in-out property <bool> export-merge-mp3: false;
+    in-out property <bool> export-merge-midi: true;
+    // 拍号 / BPM 弹框
+    in-out property <string> time-signature: "4/4";
+    in-out property <bool> show-tempo: false;
+    in-out property <bool> show-timesig: false;
+    in-out property <float> bpm-value: 120;
+    in-out property <bool> show-rename: false;
+    in-out property <string> rename-text: "";
+    // 音轨更多菜单（App 层全局浮层，避免被 ScrollView 裁切）
+    in-out property <bool> show-track-menu: false;
+    in-out property <int> track-menu-idx: -1;
+    in-out property <length> menu-x: 0px;
+    in-out property <length> menu-y: 0px;
+    in-out property <string> track-menu-name: "";
+    in-out property <bool> track-menu-has-midi: false;
+
+    callback choose-file(); callback extract(); callback toggle-solo(int); callback toggle-mute(int); callback set-volume(int, float);
+    callback seek(float); callback view(int); callback set-model(int); callback set-format(int);
+    callback rename-track(int); callback duplicate-track(int); callback delete-track(int);
+    callback set-pan(int, float);
+    callback playpause(); callback stop(); callback set-view(int);
+    in-out property <bool> roll-follow-on: false;   // 卷帘跟随播放开关
+    in-out property <bool> note-busy: false;         // 音符转录中
+    in-out property <float> note-progress: 0;        // 转录进度 0..1（从左往右）
+    callback roll-seek(float); callback roll-zoom(int); callback roll-follow(bool);
+    callback open-export(); callback export-toggle-sel(int); callback export-toggle-fmt(int, int);
+    callback export-all(bool); callback export-set-merge-on(bool); callback export-set-merge-fmt(int);
+    callback export-confirm(); callback export-cancel();
+    callback open-tempo(); callback close-tempo(); callback bpm-delta(float); callback bpm-apply(bool);
+    callback open-timesig(); callback close-timesig(); callback set-timesig(string);
+    callback rename-confirm(); callback rename-cancel();
+    callback open-track-menu(int, length, length); callback close-track-menu();
+    callback menu-view(); callback menu-rename(); callback menu-duplicate(); callback menu-delete();
+
+    VerticalLayout {
+        spacing: 6px; padding: 12px;
+        // 顶部标题栏
+        HorizontalLayout { spacing: 12px; height: 40px;
+            Text { text: "♪"; font-size: 24px; color: #4dd0c1; vertical-alignment: center; }
+            Text { text: "音轨工坊"; font-size: 18px; font-weight: 700; color: #e6e9f2; vertical-alignment: center; }
+            Text { text: "Stem Studio"; font-size: 11px; color: #6f7b95; vertical-alignment: center; }
+            Btn { text: "拍号 " + root.time-signature; width: 72px; height: 26px; clicked => { root.open-timesig(); } }
+            Btn { text: "速度 " + root.bpm; width: 84px; height: 26px; clicked => { root.open-tempo(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn { text: "导出…"; width: 88px; enabled: root.tracks.length > 0; clicked => { root.open-export(); } }
+        }
+
+        // 播放控制条
+        HorizontalLayout { spacing: 8px; height: 36px;
+            Btn { text: "|◀"; width: 34px; height: 28px; enabled: root.total-sec > 0; clicked => { root.seek(0.0); } }
+            Btn { text: root.is-playing ? "暂停" : "播放"; width: 56px; height: 28px; enabled: root.total-sec > 0; clicked => { root.playpause(); } }
+            Btn { text: "▶|"; width: 34px; height: 28px; enabled: root.total-sec > 0; clicked => { root.seek(1.0); } }
+            Btn { text: "停止"; width: 44px; height: 28px; enabled: root.total-sec > 0; clicked => { root.stop(); } }
+            Text { text: root.play-time; font-size: 12px; color: #c9d0e0; width: 84px; vertical-alignment: center; }
+            SeekBar { pos: root.play-pos; enabled: root.total-sec > 0; horizontal-stretch: 1;
+                seek(p) => { root.seek(p); } }
+            Text { text: root.duration; font-size: 11px; color: #6f7b95; width: 50px; vertical-alignment: center; horizontal-alignment: right; }
+        }
+
+        HorizontalLayout {
+            spacing: 8px; vertical-stretch: 1;
+            // 左侧：输入与提取
+            Rectangle { width: 210px; background: #1a1d29; border-radius: 8px; border-width: 1px; border-color: #2f3446;
+                VerticalLayout { spacing: 8px; padding: 12px;
+                    Text { text: "输入与提取"; font-size: 13px; font-weight: 700; color: #4dd0c1; }
+                    Rectangle { height: 56px; background: #12141d; border-radius: 6px; border-width: 1px; border-color: #2f3446;
+                        VerticalLayout { spacing: 2px; padding: 8px;
+                            Text { text: root.audio-path == "" ? "未选择音频" : "♪ " + root.audio-name; font-size: 11px; font-weight: 600;
+                                color: root.audio-path == "" ? #6f7b95 : #4dd0c1; overflow: elide; }
+                            Text { text: root.audio-path == "" ? "点击下面按钮打开音频文件" : "已就绪 · 可提取"; font-size: 9px; color: #6f7b95; }
+                        }
+                    }
+                    Btn { text: "打开音频文件…"; clicked => { root.choose-file(); } }
+                    Btn { text: root.busy ? "提取中…" : "开始提取音轨"; enabled: !root.busy && root.audio-path != ""; clicked => { root.extract(); } }
+                    Rectangle { height: 8px; background: #12141d; border-radius: 4px; clip: true;
+                        Rectangle { x: 0; width: parent.width * root.progress; height: 100%; background: #5b9dff; border-radius: 4px; } }
+                    Text { text: root.status; font-size: 10px; color: #9aa3b8; wrap: word-wrap; min-height: 32px; }
+                    // 支持的输入格式说明
+                    Rectangle { background: #12141d; border-radius: 6px; padding: 8px;
+                        VerticalLayout { spacing: 3px;
+                            Text { text: "支持输入格式"; font-size: 10px; font-weight: 600; color: #4dd0c1; }
+                            Text { text: "MP3 · WAV · FLAC · OGG · AIFF"; font-size: 9px; color: #9aa3b8; wrap: word-wrap; }
+                            Text { text: "本地离线处理，文件不会上传"; font-size: 8px; color: #6f7b95; wrap: word-wrap; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    Btn { text: root.view-mode == 0 ? "钢琴卷帘 →" : "← 音轨列表"; height: 30px; clicked => { root.set-view(root.view-mode == 0 ? 1 : 0); } }
+                }
+            }
+
+            // 主视图：音轨列表(DAW) 或 钢琴卷帘
+            Rectangle { background: #10131c; border-radius: 8px; border-width: 1px; border-color: #2f3446; vertical-stretch: 1; clip: true;
+                if root.view-mode == 0: Rectangle {
+                    width: 100%; height: 100%;   // 关键：撑满父 Rectangle，否则内部 vertical-stretch 全部失效
+                    VerticalLayout {
+                        // 时间刻度尺
+                        Rectangle { height: 22px; background: #0a0c12;
+                            HorizontalLayout { padding-left: 262px;
+                                for i in 9: Text { text: (i * 24) + "s"; font-size: 9px; color: #5a6276; horizontal-stretch: 1; }
+                            }
+                        }
+                        // 轨道容器占满剩余高度，每轨按容器高度均分（绝对定位，可靠填满）
+                        tracks-box := Rectangle {
+                            vertical-stretch: 1; clip: true;
+                            for t[i] in root.tracks: DawTrack {
+                                y: i * tracks-box.height / max(1, root.tracks.length);
+                                width: 100%;
+                                row-height: tracks-box.height / max(1, root.tracks.length);
+                                info: t; index: i; play-pos: root.play-pos;
+                                toggle-solo(idx) => { root.toggle-solo(idx); }
+                                toggle-mute(idx) => { root.toggle-mute(idx); }
+                                set-volume(idx, v) => { root.set-volume(idx, v); }
+                                set-pan(idx, p) => { root.set-pan(idx, p); }
+                                seek(p) => { root.seek(p); }
+                                view(idx) => { root.view(idx); }
+                                open-track-menu(idx, mx, my) => { root.open-track-menu(idx, mx, my); }
+                            }
+                        }
+                        Text { text: root.tracks.length == 0 ? "打开 MP3 并提取音轨后，这里显示多轨波形" : ""; color: #4a5163; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                if root.view-mode == 1: Rectangle {
+                    width: 100%; height: 100%;
+                    VerticalLayout { spacing: 6px; padding: 8px;
+                        Text { text: root.midi-title; font-size: 12px; color: #c9d0e0; }
+                        // 转录进度条：从左(x=0)往右填充
+                        if root.note-busy: Rectangle { height: 10px; background: #0f1119; border-radius: 5px;
+                            Rectangle { x: 0; width: parent.width * root.note-progress; height: 100%; background: #4dd0c1; border-radius: 5px; }
+                        }
+                        PianoRoll { notes: root.notes; vertical-stretch: 1; play-sec: root.play-sec; total-sec: root.total-sec;
+                            view-start: root.roll-start; view-span: root.roll-span; empty-msg: root.notes.length == 0; seek(p) => { root.roll-seek(p); } }
+                        HorizontalLayout { spacing: 8px; height: 28px;
+                            Btn { text: "−"; width: 26px; clicked => { root.roll-zoom(-1); } }
+                            Text { text: Math.round(root.roll-span) + "s"; font-size: 10px; color: #c9d0e0; width: 36px; vertical-alignment: center; }
+                            Btn { text: "+"; width: 26px; clicked => { root.roll-zoom(1); } }
+                            Slider { minimum: 0; maximum: max(0, root.total-sec - root.roll-span); value: root.roll-start; horizontal-stretch: 1; changed => { root.roll-start = self.value; } }
+                            Rectangle {
+                                width: 92px; height: 26px; border-radius: 5px;
+                                background: root.roll-follow-on ? #2d6a5f : #242838;
+                                border-width: 1px; border-color: root.roll-follow-on ? #4dd0c1 : #3a4054;
+                                Text { text: root.roll-follow-on ? "● 跟随中" : "○ 跟随播放"; font-size: 10px;
+                                    color: root.roll-follow-on ? #7ff0dc : #9aa3b8;
+                                    horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { width: 100%; height: 100%; clicked => { root.roll-follow(!root.roll-follow-on); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.show-export: ExportDialog { rows: root.export-rows;
+        merge-on: root.export-merge-on;
+        merge-wav: root.export-merge-wav; merge-flac: root.export-merge-flac;
+        merge-mp3: root.export-merge-mp3; merge-midi: root.export-merge-midi;
+        toggle-sel(i) => { root.export-toggle-sel(i); }
+        toggle-fmt(i, f) => { root.export-toggle-fmt(i, f); }
+        confirm => { root.export-confirm(); } cancel => { root.export-cancel(); }
+        select-all(on) => { root.export-all(on); }
+        set-merge-on(on) => { root.export-set-merge-on(on); }
+        set-merge-fmt(f) => { root.export-set-merge-fmt(f); } }
+
+    if root.show-timesig: TimeSigDialog { current: root.time-signature;
+        pick(s) => { root.set-timesig(s); } cancel => { root.close-timesig(); } }
+    if root.show-tempo: TempoDialog { bpm: root.bpm-value;
+        delta(d) => { root.bpm-delta(d); } confirm => { root.bpm-apply(true); } cancel => { root.close-tempo(); } }
+    if root.show-rename: Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.68);
+        Rectangle { width: 320px; height: 150px; background: #1a1d29; border-radius: 12px; border-width: 1px; border-color: #3a4054;
+            VerticalLayout { spacing: 10px; padding: 16px;
+                Text { text: "重命名音轨"; font-size: 14px; font-weight: 700; color: #4dd0c1; }
+                LineEdit { text: root.rename-text; edited => { root.rename-text = self.text; } height: 34px; }
+                HorizontalLayout { spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    Btn { text: "取消"; width: 70px; clicked => { root.rename-cancel(); } }
+                    Btn { text: "确定"; width: 80px; clicked => { root.rename-confirm(); } }
+                }
+            }
+        }
+    }
+
+    // 音轨更多菜单：App 层浮层，固定在窗口内，不会被 ScrollView 裁切
+    if root.show-track-menu: Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: transparent;
+        TouchArea { width: 100%; height: 100%; clicked => { root.close-track-menu(); } }
+        menu := Rectangle {
+            x: clamp(root.menu-x - 8px, 8px, root.width - 166px);
+            y: clamp(root.menu-y + 24px, 8px, root.height - 184px);
+            width: 158px; height: 176px;
+            background: #222636; border-radius: 10px; border-width: 1px; border-color: #3a4054;
+            drop-shadow-blur: 12px; drop-shadow-color: #000000; drop-shadow-offset-y: 4px;
+            VerticalLayout { spacing: 4px; padding: 8px;
+                Text { text: root.track-menu-name; font-size: 11px; font-weight: 700; color: #4dd0c1; overflow: elide; }
+                Btn { text: "查看音符"; height: 30px; clicked => { root.menu-view(); } }
+                Btn { text: "重命名"; height: 30px; clicked => { root.menu-rename(); } }
+                Btn { text: "复制音轨"; height: 30px; clicked => { root.menu-duplicate(); } }
+                Btn { text: "删除音轨"; height: 30px; clicked => { root.menu-delete(); } }
+            }
+        }
+    }
+}

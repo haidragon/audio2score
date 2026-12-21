@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""audio2score Studio 的后端接口（供 GUI 调用）。
+
+设计：每个子命令从 stdin 读一个 JSON 对象，处理后向 stdout 打一行 JSON 结果。
+进度/日志走 stderr（带进度百分比），结果走 stdout，互不干扰。
+
+子命令：
+  probe          探测音频（时长/采样率）
+  detect_bpm     从音频检测真实 BPM（不写死）
+  list_models    列出可用模型/格式
+  list_stems     列出某产物目录里的音轨及各格式文件
+  separate       分离音轨 + 可选转录 MIDI
+  merge          合并选中的 MIDI 轨
+  waveform       生成音频波形峰值（供 GUI 画波形）
+  midi_notes     读取 MIDI 的音符（供 GUI 画钢琴卷帘）
+
+所有路径/产物锁在项目目录内，全程离线。
+"""
+import json
+import sys
+import os
+import subprocess
+import shutil
+from pathlib import Path
+
+# A2S_ROOT 由打包后的 App 注入，指向 bundle 内 Resources；源码运行时回退到脚本上级目录
+ROOT = Path(os.environ.get("A2S_ROOT", Path(__file__).resolve().parent.parent))
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+# 锁死离线与本地缓存
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TORCH_HOME", str(ROOT / ".torch"))
+os.environ.setdefault("TMPDIR", str(ROOT / ".tmp"))
+
+STEMS_4S = ["drums", "bass", "other", "vocals"]
+STEMS_6S = ["drums", "bass", "other", "vocals", "guitar", "piano"]
+
+# 中文显示名
+STEM_CN = {
+    "drums": "鼓", "bass": "贝斯", "other": "其他",
+    "vocals": "人声", "guitar": "吉他", "piano": "钢琴",
+}
+
+
+_REAL_STDOUT = sys.stdout  # 保存真正的结果通道
+
+def out(obj):
+    _REAL_STDOUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _REAL_STDOUT.flush()
+
+
+def log(msg, pct=None):
+    sys.stderr.write(json.dumps({"log": msg, "pct": pct}, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
+
+
+def resolve(path):
+    """相对路径按项目根目录解析。"""
+    p = Path(path)
+    return p if p.is_absolute() else ROOT / p
+
+
+def cmd_probe(a):
+    import soundfile as sf
+    p = resolve(a["audio"])
+    info = sf.info(str(p))
+    out({"ok": True, "audio": str(p), "duration": round(info.frames / info.samplerate, 2),
+         "samplerate": info.samplerate, "channels": info.channels})
+
+
+def cmd_detect_bpm(a):
+    from align_midi_time import resolve_bpm
+    audio = resolve(a["audio"]) if a.get("audio") else None
+    bpm = resolve_bpm(audio=audio, bpm=a.get("bpm"), double=a.get("double", True))
+    out({"ok": True, "bpm": round(bpm, 2), "notation_bpm": round(bpm, 2)})
+
+
+def cmd_list_models(a):
+    out({"ok": True, "models": [
+        {"key": "4s", "name": "4 轨（推荐，质量最好）", "stems": STEMS_4S},
+        {"key": "6s", "name": "6 轨（含吉他/钢琴）", "stems": STEMS_6S},
+    ], "formats": ["wav", "flac", "mp3"]})
+
+
+def cmd_list_stems(a):
+    """列出产物目录里的音轨：每轨有哪些格式文件、音符数、时长。"""
+    import mido
+    import soundfile as sf
+    d = resolve(a["dir"])
+    if not d.exists():
+        out({"ok": True, "dir": str(d), "stems": []})
+        return
+    stems = []
+    audio_ext = ("wav", "flac", "mp3")
+    # 只列标准音轨名，排除合并产物（如 三轨合奏_*.mid）
+    known = set(STEMS_6S)
+    seen = set()
+    for f in sorted(d.iterdir()):
+        if f.name.startswith("._") or f.is_dir():
+            continue
+        stem = f.stem
+        if stem in known:
+            seen.add(stem)
+    # 按标准音轨顺序 + 中文名匹配
+    order = {s: i for i, s in enumerate(STEMS_6S)}
+    for stem in sorted(seen, key=lambda s: order.get(s, 99)):
+        files = {}
+        for ext in audio_ext:
+            p = d / f"{stem}.{ext}"
+            if p.exists():
+                files[ext] = str(p)
+        mid = d / f"{stem}.mid"
+        notes = 0
+        if mid.exists():
+            try:
+                m = mido.MidiFile(str(mid))
+                notes = sum(1 for t in m.tracks for x in t if x.type == "note_on" and x.velocity > 0)
+            except Exception:
+                pass
+        dur = 0
+        first_audio = next((files[e] for e in audio_ext if e in files), None)
+        if first_audio:
+            try:
+                info = sf.info(first_audio)
+                dur = round(info.frames / info.samplerate, 2)
+            except Exception:
+                pass
+        stems.append({"name": stem, "cn": STEM_CN.get(stem, stem),
+                      "files": files, "mid": str(mid) if mid.exists() else None,
+                      "notes": notes, "duration": dur})
+    out({"ok": True, "dir": str(d), "stems": stems})
+
+
+def cmd_separate(a):
+    """分离音轨（+可选批量转录）。全程走现有脚本逻辑。
+
+    性能优化：导出 MIDI 时用 batch_transcribe.py，模型只加载一次，
+    循环转录所有音轨；不再逐轨重启进程重复加载 5.1G 模型。
+    """
+    import numpy as np
+    import soundfile as sf
+    from separate import (load_config, load_audio, separate_torch, separate_mlx,
+                          save_audio)
+
+    audio = resolve(a["audio"])
+    outdir = resolve(a["outdir"])
+    outdir.mkdir(parents=True, exist_ok=True)
+    model = a.get("model", "4s")
+    fmt = a.get("format", "flac")
+    device = a.get("device", "mps")
+    shifts = int(a.get("shifts", 1))
+    do_midi = bool(a.get("midi", False))
+    stems_sel = a.get("stems") or None  # list 或 None
+
+    log(f"加载模型 {model} ...", 5)
+    cfg = load_config(model)
+    sr = 44100
+    log(f"读取音频 {audio.name} ...", 10)
+    wav = load_audio(str(audio), sr)
+    duration = wav.shape[-1] / sr
+    log(f"分离中（时长 {duration:.1f}s）...", 20)
+
+    backend = "mlx" if model == "6s" else "torch"
+    if backend == "mlx":
+        sources, names, _ = separate_mlx(wav, cfg, shifts)
+    else:
+        sources, names, _ = separate_torch(wav, cfg, device, shifts)
+
+    # 先写出所有音轨音频（临时 wav 供转录用）
+    total = len(names)
+    results = []
+    selected = []
+    for i, name in enumerate(names):
+        if stems_sel and name not in stems_sel:
+            continue
+        arr = sources[i]
+        log(f"写出 {name} ...", 20 + int(45 * (i + 1) / total))
+        save_audio(arr, outdir / f"{name}.{fmt}", fmt, sr)
+        selected.append((name, arr))
+        results.append({"name": name, "cn": STEM_CN.get(name, name),
+                        "audio": str(outdir / f"{name}.{fmt}"),
+                        "mid": None})
+
+    # BPM 检测（供 GUI 显示 + 转录对齐）
+    bpm = None
+    try:
+        from align_midi_time import resolve_bpm
+        bpm = round(resolve_bpm(audio=audio), 2)
+    except Exception as e:
+        log(f"BPM 检测跳过: {e}")
+
+    # ★ 批量转录：模型只加载一次，循环转录所有选中音轨
+    if do_midi and selected:
+        log(f"批量转录 {len(selected)} 条音轨（模型只加载一次）...", 66)
+        tmp_dir = ROOT / ".tmp" / f"batch_{os.getpid()}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        wavs, outs = {}, {}
+        for name, arr in selected:
+            wavs[name] = str(tmp_dir / f"{name}.wav")
+            outs[name] = str(outdir / f"{name}.mid")
+            sf.write(wavs[name], np.clip(arr.T, -1.0, 1.0), sr, format="WAV")
+        payload = {"wavs": wavs, "outs": outs, "bpm": bpm, "device": device}
+        try:
+            bt = subprocess.run(
+                [str(ROOT / ".venv" / "bin" / "python"),
+                 str(ROOT / "scripts" / "batch_transcribe.py")],
+                input=json.dumps(payload), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={**os.environ, "TORCH_HOME": str(ROOT / ".torch"),
+                     "HF_HUB_OFFLINE": "1", "TMPDIR": str(ROOT / ".tmp")},
+            )
+            # 转发批量转录的进度行
+            for ln in bt.stderr.splitlines():
+                try:
+                    v = json.loads(ln)
+                    if "pct" in v:
+                        log(v.get("log", ""), v["pct"])
+                except Exception:
+                    pass
+            bres = json.loads(bt.stdout.strip().splitlines()[-1]) if bt.stdout.strip() else {}
+            for r in results:
+                dn = bres.get("done", {}).get(r["name"], {})
+                if dn.get("mid") and Path(dn["mid"]).exists():
+                    r["mid"] = dn["mid"]
+        except Exception as e:
+            log(f"批量转录失败: {e}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    log("完成", 100)
+    out({"ok": True, "outdir": str(outdir), "duration": round(duration, 2),
+         "bpm": bpm, "stems": results})
+
+
+def cmd_merge(a):
+    """合并选中的 MIDI 轨（人声置顶、避 ch9、tempo 一致校验）。"""
+    import mido
+    d = resolve(a["dir"])
+    outpath = resolve(a["out"])
+    names = a["stems"]  # 有序列表
+    inpaths = [d / f"{n}.mid" for n in names]
+    missing = [str(p) for p in inpaths if not p.exists()]
+    if missing:
+        out({"ok": False, "error": "缺少 MIDI: " + ", ".join(missing)})
+        return
+    # 校验 tempo 一致
+    tempos = set()
+    for p in inpaths:
+        m = mido.MidiFile(str(p))
+        for t in m.tracks:
+            for x in t:
+                if x.type == "set_tempo":
+                    tempos.add(round(mido.tempo2bpm(x.tempo), 1))
+    if len(tempos) > 1:
+        out({"ok": False, "error": f"输入轨 tempo 不一致 {sorted(tempos)}，请先对齐"})
+        return
+    # 调用 merge_midi 的核心（作为子进程或内联）——这里内联重实现关键逻辑
+    CHANNELS = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15]
+    merged = mido.MidiFile(type=1)
+    merged.ticks_per_beat = 480
+    tempo_val = mido.bpm2tempo(next(iter(tempos)) if tempos else 120.0)
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("track_name", name="Tempo", time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=tempo_val, time=0))
+    # 人声置顶
+    def is_vocal(n):
+        return any(k in n.lower() for k in ("voice", "vocal", "sing")) or "人声" in n or "唱" in n
+    def is_drum(n):
+        return "drum" in n.lower() or "鼓" in n
+    inpaths_sorted = sorted(inpaths, key=lambda p: (0 if is_vocal(p.stem) else 1))
+    # 收集每轨主轨
+    loaded = []
+    for p in inpaths_sorted:
+        src = mido.MidiFile(str(p))
+        main_tr = next((t for t in src.tracks if any(m.type == "note_on" and m.velocity > 0 for m in t)), None)
+        if main_tr:
+            loaded.append((p, src, main_tr))
+    used = set()
+    for p, src, main_tr in loaded:
+        nm = next((m.name for m in main_tr if m.type == "track_name"), p.stem)
+        ch = next((c for c in CHANNELS if c not in used), 0)
+        used.add(ch)
+        newtr = mido.MidiTrack()
+        newtr.append(mido.MetaMessage("track_name", name=nm, time=0))
+        newtr.append(mido.MetaMessage("set_tempo", tempo=tempo_val, time=0))
+        for m in main_tr:
+            if m.type in ("track_name", "set_tempo"):
+                continue
+            mm = m.copy()
+            if m.type in ("note_on", "note_off"):
+                mm.channel = ch
+            if m.type == "program_change":
+                mm.channel = ch
+            newtr.append(mm)
+        merged.tracks.append(newtr)
+    merged.tracks.insert(0, meta)
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    merged.save(str(outpath))
+    out({"ok": True, "out": str(outpath), "stems": [p.stem for p, _, _ in loaded],
+         "tempo": round(next(iter(tempos)), 2) if tempos else 120.0})
+
+
+def cmd_waveform(a):
+    """生成波形峰值数组（降采样，供 GUI 画波形）。"""
+    import soundfile as sf
+    import numpy as np
+    p = resolve(a["audio"])
+    points = int(a.get("points", 200))
+    info = sf.info(str(p))
+    data, sr = sf.read(str(p), dtype="float32", always_2d=True)
+    mono = data.mean(axis=1)
+    n = len(mono)
+    block = max(1, n // points)
+    peaks = []
+    for i in range(0, n, block):
+        seg = mono[i:i + block]
+        peaks.append(round(float(np.abs(seg).max()), 4))
+    out({"ok": True, "peaks": peaks, "duration": round(n / sr, 2)})
+
+
+def cmd_waveforms(a):
+    """一次生成所有音轨的波形峰值（供 GUI 多轨视图画波形）。
+
+    输入: {"dir": 产物目录, "names": [轨名...], "points": 每轨采样点数}
+    输出: {"ok":true, "tracks":[{"name":..,"peaks":[..],"duration":..}], "duration": 全局最长时长}
+    """
+    import soundfile as sf
+    import numpy as np
+    d = resolve(a["dir"])
+    names = a.get("names") or []
+    points = int(a.get("points", 200))
+    tracks = []
+    gmax = 0.0
+    for name in names:
+        f = None
+        for ext in ("flac", "wav", "mp3"):
+            p = d / f"{name}.{ext}"
+            if p.exists():
+                f = p
+                break
+        if f is None:
+            tracks.append({"name": name, "peaks": [], "duration": 0.0})
+            continue
+        info = sf.info(str(f))
+        data, sr = sf.read(str(f), dtype="float32", always_2d=True)
+        mono = data.mean(axis=1)
+        n = len(mono)
+        dur = n / sr
+        gmax = max(gmax, dur)
+        block = max(1, n // points)
+        peaks = [round(float(np.abs(mono[i:i + block]).max()), 4)
+                 for i in range(0, n, block)]
+        tracks.append({"name": name, "peaks": peaks, "duration": round(dur, 2)})
+    out({"ok": True, "tracks": tracks, "duration": round(gmax, 2)})
+
+
+def cmd_midi_notes(a):
+    """读取 MIDI 音符（供 GUI 画钢琴卷帘）。"""
+    import mido
+    p = resolve(a["midi"])
+    m = mido.MidiFile(str(p))
+    # 用 tempo map 把 tick 精确换算成秒（支持变速）
+    from align_midi_time import collect_events, build_tempo_map, tick_to_sec
+    all_events = collect_events(m)
+    tmap = build_tempo_map(all_events, default_tempo=500000)
+    tpq = m.ticks_per_beat
+    notes = []
+    for ti, tr in enumerate(m.tracks):
+        t = 0
+        active = {}
+        for msg in tr:
+            t += msg.time
+            if msg.type == "note_on" and msg.velocity > 0:
+                active[(msg.channel, msg.note)] = (t, msg.velocity)
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                key = (msg.channel, msg.note)
+                if key in active:
+                    st, vel = active.pop(key)
+                    notes.append({"track": ti, "pitch": msg.note,
+                                  "start": round(tick_to_sec(st, tmap, tpq), 3),
+                                  "end": round(tick_to_sec(t, tmap, tpq), 3), "vel": vel})
+    out({"ok": True, "notes": notes, "count": len(notes),
+         "range": [min((n["pitch"] for n in notes), default=0),
+                   max((n["pitch"] for n in notes), default=0)]})
+
+
+def _notes_from(m):
+    """从 MidiFile 提取音符（供 cmd_view_midi 复用）。"""
+    from align_midi_time import collect_events, build_tempo_map, tick_to_sec
+    tmap = build_tempo_map(collect_events(m), default_tempo=500000)
+    tpq = m.ticks_per_beat
+    notes = []
+    for ti, tr in enumerate(m.tracks):
+        t = 0
+        active = {}
+        for msg in tr:
+            t += msg.time
+            if msg.type == "note_on" and msg.velocity > 0:
+                active[(msg.channel, msg.note)] = (t, msg.velocity)
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                key = (msg.channel, msg.note)
+                if key in active:
+                    st, vel = active.pop(key)
+                    notes.append({"track": ti, "pitch": msg.note,
+                                  "start": round(tick_to_sec(st, tmap, tpq), 3),
+                                  "end": round(tick_to_sec(t, tmap, tpq), 3), "vel": vel})
+    return notes
+
+
+def cmd_view_midi(a):
+    """查看音符：若 .mid 不存在则用该轨音频现场转录，再返回音符。
+    进度通过 stderr 的 log(pct) 输出，供 GUI 进度条从左往右显示。
+    """
+    import mido
+    import soundfile as sf
+    mid = resolve(a["midi"])
+    audio = resolve(a.get("audio", ""))
+    cached = mid.exists()
+    if cached:
+        log("使用缓存的 MIDI（秒开）", 100)
+    else:
+        if not audio or not audio.exists():
+            out({"ok": False, "error": "缺少 MIDI 且无对应音轨音频"})
+            return
+        log("读取音频…", 5)
+        from separate import transcribe_to_midi
+        data, sr = sf.read(str(audio), dtype="float32", always_2d=True)
+        log("加载转录模型…", 15)
+        mid.parent.mkdir(parents=True, exist_ok=True)
+        # 转录是整块 subprocess，无法细分；用线程每秒递增 pct 让进度条平滑推进(15→85)
+        import threading, time
+        state = {"pct": 15, "run": True}
+        def tick():
+            while state["run"] and state["pct"] < 85:
+                time.sleep(1.0)
+                if state["run"]:
+                    state["pct"] = min(85, state["pct"] + 3)
+                    log("转录中…", state["pct"])
+        th = threading.Thread(target=tick, daemon=True)
+        th.start()
+        try:
+            transcribe_to_midi(data.T, mid, sr)
+        finally:
+            state["run"] = False
+        log("转录完成", 90)
+    if not mid.exists():
+        out({"ok": False, "error": "转录未生成 MIDI"})
+        return
+    log("解析音符…", 95)
+    notes = _notes_from(mido.MidiFile(str(mid)))
+    out({"ok": True, "notes": notes, "count": len(notes), "cached": cached,
+         "range": [min((n["pitch"] for n in notes), default=0),
+                   max((n["pitch"] for n in notes), default=0)]})
+
+def cmd_render_midi(a):
+    """把 MIDI 用简易合成（衰减正弦+泛音，模拟钢琴）渲染成 wav 供试听。零外部依赖。"""
+    import mido
+    import numpy as np
+    import soundfile as sf
+    p = resolve(a["midi"])
+    outpath = resolve(a.get("out", str(p.with_suffix(".preview.wav"))))
+    m = mido.MidiFile(str(p))
+    sr = 22050
+    tpq = m.ticks_per_beat
+    tempo = 500000
+    ev = collect_events_safe(m)
+    for _, msg in ev:
+        if msg.type == "set_tempo":
+            tempo = msg.tempo
+            break
+    sec_per_tick = (tempo / 1e6) / tpq
+    # 收集所有音符 (start_sec, dur_sec, pitch, vel)
+    notes = []
+    for tr in m.tracks:
+        t = 0
+        active = {}
+        for msg in tr:
+            t += msg.time
+            if msg.type == "note_on" and msg.velocity > 0:
+                active.setdefault((msg.channel, msg.note), []).append((t, msg.velocity))
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                key = (msg.channel, msg.note)
+                if key in active and active[key]:
+                    st, vel = active[key].pop(0)
+                    dur = max(0.05, (t - st) * sec_per_tick)
+                    notes.append((st * sec_per_tick, dur, msg.note, vel))
+    if not notes:
+        out({"ok": False, "error": "MIDI 无音符"})
+        return
+    total = max(st + dur for st, dur, _, _ in notes) + 0.5
+    buf = np.zeros(int(total * sr), dtype=np.float32)
+    for st, dur, pitch, vel in notes:
+        freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        start = int(st * sr)
+        n = int(dur * sr)
+        if start >= len(buf) or n <= 0:
+            continue
+        n = min(n, len(buf) - start)
+        t = np.arange(n) / sr
+        # 基频 + 2/3 次泛音，指数衰减包络，模拟钢琴
+        env = np.exp(-3.0 * t / max(dur, 0.1)) * np.minimum(1.0, t * 200)
+        wave = (np.sin(2 * np.pi * freq * t)
+                + 0.4 * np.sin(2 * np.pi * freq * 2 * t)
+                + 0.2 * np.sin(2 * np.pi * freq * 3 * t))
+        buf[start:start + n] += (wave * env * (vel / 127.0) * 0.25).astype(np.float32)
+    buf = np.clip(buf, -1, 1)
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(outpath), buf, sr)
+    out({"ok": True, "out": str(outpath), "duration": round(total, 2), "notes": len(notes)})
+
+
+def collect_events_safe(m):
+    ev = []
+    for tr in m.tracks:
+        t = 0
+        for msg in tr:
+            t += msg.time
+            ev.append((t, msg))
+    ev.sort(key=lambda x: x[0])
+    return ev
+
+
+def _merge_midi(d, names, outpath):
+    """合并多个 MIDI（人声置顶、避 ch9、tempo 一致），返回 (ok, msg)。"""
+    import mido
+    inpaths = [d / f"{n}.mid" for n in names]
+    missing = [str(p) for p in inpaths if not p.exists()]
+    if missing:
+        return False, "缺少 MIDI: " + ", ".join(missing)
+    tempos = set()
+    for p in inpaths:
+        m = mido.MidiFile(str(p))
+        for t in m.tracks:
+            for x in t:
+                if x.type == "set_tempo":
+                    tempos.add(round(mido.tempo2bpm(x.tempo), 1))
+    CHANNELS = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15]
+    merged = mido.MidiFile(type=1); merged.ticks_per_beat = 480
+    tempo_val = mido.bpm2tempo(next(iter(tempos)) if tempos else 120.0)
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("track_name", name="Tempo", time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=tempo_val, time=0))
+    def is_vocal(n):
+        return any(k in n.lower() for k in ("voice", "vocal", "sing")) or "人声" in n or "唱" in n
+    inpaths_sorted = sorted(inpaths, key=lambda p: (0 if is_vocal(p.stem) else 1))
+    used = set()
+    for p in inpaths_sorted:
+        src = mido.MidiFile(str(p))
+        main_tr = next((t for t in src.tracks if any(m.type == "note_on" and m.velocity > 0 for m in t)), None)
+        if not main_tr:
+            continue
+        nm = next((m.name for m in main_tr if m.type == "track_name"), p.stem)
+        ch = next((c for c in CHANNELS if c not in used), 0); used.add(ch)
+        newtr = mido.MidiTrack()
+        newtr.append(mido.MetaMessage("track_name", name=nm, time=0))
+        newtr.append(mido.MetaMessage("set_tempo", tempo=tempo_val, time=0))
+        for m in main_tr:
+            if m.type in ("track_name", "set_tempo"):
+                continue
+            mm = m.copy()
+            if m.type in ("note_on", "note_off", "program_change"):
+                mm.channel = ch
+            newtr.append(mm)
+        merged.tracks.append(newtr)
+    merged.tracks.insert(0, meta)
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    merged.save(str(outpath))
+    return True, "ok"
+
+
+def _mix_audio(d, names, outpath, fmt):
+    """把多个音轨音频混音成一个（对齐到最短长度，归一化防削波），写出指定格式。"""
+    import soundfile as sf
+    import numpy as np
+    arrs = []
+    for n in names:
+        src = d / f"{n}.wav"
+        if not src.exists():
+            continue
+        data, sr = sf.read(str(src), dtype="float32", always_2d=True)
+        arrs.append(data)
+    if not arrs:
+        return False, "没有可混音的音频"
+    n = min(len(a) for a in arrs)
+    ch = max(a.shape[1] for a in arrs)
+    mix = np.zeros((n, ch), dtype="float32")
+    for a in arrs:
+        seg = a[:n]
+        if seg.shape[1] < ch:
+            seg = np.concatenate([seg, np.zeros((n, ch - seg.shape[1]), dtype="float32")], axis=1)
+        mix += seg
+    mix /= len(arrs)
+    peak = float(np.abs(mix).max())
+    if peak > 1.0:
+        mix = mix / peak
+    from separate import save_audio
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    save_audio(mix.T, outpath, fmt, sr)
+    return True, "ok"
+
+
+def cmd_export(a):
+    """按弹框选择导出：每轨勾选格式单独导出 + 可选合并轨(音频混音+MIDI合并)。"""
+    d = resolve(a["dir"])
+    outdir = resolve(a.get("outdir", str(d / "导出")))
+    outdir.mkdir(parents=True, exist_ok=True)
+    rows = a.get("rows", [])       # [{name, wav, flac, mp3, midi}]
+    merge = a.get("merge", {})     # {on, wav, flac, mp3, midi}
+    files = []
+    total_steps = len(rows) * 4 + (4 if merge.get("on") else 0)
+    step = 0
+    # 1) 每条选中轨的勾选格式：复制源目录已有文件到导出目录
+    for row in rows:
+        name = row.get("name", "")
+        for fmt in ("wav", "flac", "mp3", "midi"):
+            if not row.get(fmt):
+                continue
+            ext = "mid" if fmt == "midi" else fmt
+            src = d / f"{name}.{ext}"
+            if src.exists():
+                shutil.copy2(src, outdir / f"{name}.{ext}")
+                files.append(f"{name}.{ext}")
+            step += 1
+            log(f"导出 {name}.{ext}", int(80 * step / max(1, total_steps)))
+    # 2) 合并轨
+    merged_names = [r.get("name", "") for r in rows if any(r.get(f) for f in ("wav", "flac", "mp3", "midi"))]
+    mfiles = []
+    if merge.get("on") and merged_names:
+        if merge.get("midi"):
+            ok, msg = _merge_midi(d, merged_names, outdir / "合并.mid")
+            if ok:
+                mfiles.append("合并.mid")
+            else:
+                log(f"合并MIDI失败: {msg}", 85)
+            step += 1
+        for fmt in ("wav", "flac", "mp3"):
+            if merge.get(fmt):
+                ok, msg = _mix_audio(d, merged_names, outdir / f"合并.{fmt}", fmt)
+                if ok:
+                    mfiles.append(f"合并.{fmt}")
+                else:
+                    log(f"合并音频失败: {msg}", 90)
+                step += 1
+    log("导出完成", 100)
+    out({"ok": True, "outdir": str(outdir), "files": files + mfiles,
+         "count": len(files) + len(mfiles)})
+
+
+def cmd_set_tempo(a):
+    """修改产物目录内所有 MIDI 的 tempo 标记（不改音符绝对时间）。
+
+    apply_all=true 时同时按 tempo 比例重排音符 tick，保持绝对秒不变（全分轨同步变速）；
+    apply_all=false 只改 tempo 标记（音符 tick 不变，播放速度随 tempo 变）。
+    """
+    import mido
+    d = resolve(a["dir"])
+    bpm = float(a["bpm"])
+    apply_all = bool(a.get("apply_all", False))
+    old_bpm = float(a.get("old_bpm", bpm)) or bpm
+    new_tempo = mido.bpm2tempo(bpm)
+    changed = []
+    for p in sorted(d.glob("*.mid")):
+        if p.name.startswith("._") or "合并" in p.name:
+            continue
+        m = mido.MidiFile(str(p))
+        ratio = old_bpm / bpm if (apply_all and bpm > 0) else 1.0
+        for tr in m.tracks:
+            for msg in tr:
+                if msg.type == "set_tempo":
+                    msg.tempo = new_tempo
+                if apply_all and msg.type in ("note_on", "note_off"):
+                    msg.time = max(0, int(round(msg.time * ratio)))
+        # 骨架轨没有 tempo 时也补一个
+        if m.tracks and not any(x.type == "set_tempo" for x in m.tracks[0]):
+            m.tracks[0].insert(0, mido.MetaMessage("set_tempo", tempo=new_tempo, time=0))
+        m.save(str(p))
+        changed.append(p.name)
+    log(f"BPM 已设为 {bpm:.1f}", 100)
+    out({"ok": True, "bpm": bpm, "changed": changed})
+
+
+def main():
+    if len(sys.argv) < 2:
+        out({"ok": False, "error": "需要子命令"})
+        return
+    cmd = sys.argv[1]
+    try:
+        line = sys.stdin.read().strip()
+        a = json.loads(line) if line else {}
+    except Exception as e:
+        out({"ok": False, "error": f"JSON 解析失败: {e}"})
+        return
+    handlers = {
+        "probe": cmd_probe, "detect_bpm": cmd_detect_bpm, "list_models": cmd_list_models,
+        "list_stems": cmd_list_stems, "separate": cmd_separate, "merge": cmd_merge,
+        "waveform": cmd_waveform, "waveforms": cmd_waveforms, "midi_notes": cmd_midi_notes,
+        "render_midi": cmd_render_midi, "export": cmd_export, "set_tempo": cmd_set_tempo,
+        "view_midi": cmd_view_midi,
+    }
+    fn = handlers.get(cmd)
+    if not fn:
+        out({"ok": False, "error": f"未知子命令: {cmd}"})
+        return
+    import contextlib
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            fn(a)
+    except Exception as e:
+        import traceback
+        log(traceback.format_exc())
+        out({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+if __name__ == "__main__":
+    main()

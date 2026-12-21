@@ -551,8 +551,7 @@ fn main() {
             if let Some(u)=u.upgrade(){
                 u.set_status("乐谱：读取/转录中…".into());
                 u.set_score_title(format!("五线谱: {}",name).into());
-                let mut tr=u.get_tracks();
-                if let Some(mut row)=tr.row_data(idx as usize){row.note_busy=true;row.note_pct=0;tr.set_row_data(idx as usize,row);}
+                u.set_note_busy(true); u.set_note_progress(0.0);
             }
             let ui_done=u.clone();let idx_u=idx as usize;let nm=name.clone();
             let ui_prog=u.clone();
@@ -561,8 +560,7 @@ fn main() {
                     let up=ui_prog.clone();
                     let cb=move |pct:i32,msg:String|{let u=up.clone();
                         let _=slint::invoke_from_event_loop(move || if let Some(u)=u.upgrade(){
-                            let mut tr=u.get_tracks();
-                            if let Some(mut row)=tr.row_data(idx_u){row.note_pct=pct;tr.set_row_data(idx_u,row);}
+                            u.set_note_progress(pct as f32/100.0);
                             u.set_status(format!("乐谱：{} {}%",msg,pct).into());
                         });
                     };
@@ -587,8 +585,9 @@ fn main() {
                     }
                     let cnt=list.len();
                     u.set_score_notes(slint::ModelRc::new(slint::VecModel::from(list)));
+                    u.set_note_busy(false);
                     let mut tr=u.get_tracks();
-                    if let Some(mut row)=tr.row_data(idx_u){row.note_busy=false;if ok&&cnt>0{row.has_midi=true;}tr.set_row_data(idx_u,row);}
+                    if let Some(mut row)=tr.row_data(idx_u){if ok&&cnt>0{row.has_midi=true;}tr.set_row_data(idx_u,row);}
                     if ok && cnt>0 {
                         u.set_score_view_start(0.0);
                         u.set_status(format!("乐谱就绪：{} 音符",cnt).into());

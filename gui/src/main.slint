@@ -163,7 +163,7 @@ component StaffNote inherits Rectangle {
         x: max(0px, (root.width - 12px) / 2);
         y: root.center-y - (root.note.diatonic - 34) * (root.line-gap / 2) - 6px;
         width: 12px; height: 9px; border-radius: 5px;
-        background: root.note.alter != 0 ? #ffb454 : #e8ebf2;
+        background: root.note.alter != 0 ? #ffb454 : #7ff0dc;
         transform-rotation: -20deg;
         opacity: (root.note.beat >= root.view-start - 1 && root.note.beat <= root.view-start + root.view-span + 1) ? 1 : 0;
     }
@@ -189,14 +189,15 @@ component StaffNotation inherits Rectangle {
     in property <float> play-beat;     // 当前播放拍
     in property <bool> empty-msg;
     callback seek(float);              // 窗口内比例 0..1
-    background: #f4f1e8; border-radius: 6px; clip: true;   // 五线谱用浅色纸面
-    // 五条谱线（高音谱表 E4/G4/B4/D5/F5 = diatonic 30/32/34/36/38）
+    background: #12151f; border-radius: 6px; clip: true;   // 深色主题五线谱
+    property <length> cy: root.height / 2;
+    // 五条谱线（高音谱表 E4/G4/B4/D5/F5 = diatonic 30/32/34/36/38），垂直居中
     for i in 5: Rectangle {
-        y: 90px - (30 + i*2 - 34) * (13px / 2) - 1px;
-        width: 100%; height: 1px; background: #2a2a2a;
+        y: root.cy - (30 + i*2 - 34) * (13px / 2) - 1px;
+        width: 100%; height: 1px; background: #4a5468;
     }
     // 高音谱号标记（用文字，避免 emoji）
-    Text { text: "𝄞"; x: 6px; y: 48px; font-size: 62px; color: #2a2a2a; }
+    Text { text: "𝄞"; x: 6px; y: root.cy - 42px; font-size: 62px; color: #9aa3b8; }
     // 音符区（左侧留 44px 给谱号）
     notes-area := Rectangle {
         x: 44px; width: parent.width - 44px; height: 100%;
@@ -204,11 +205,11 @@ component StaffNotation inherits Rectangle {
         for i in 40: Rectangle {
             x: (i*4 - root.view-start) / root.view-span * parent.width;
             width: 1px; height: 180px; y: 0;
-            background: Math.mod(i,1) == 0 ? #c8c2b0 : transparent;
+            background: #2a3042;
         }
         for n in root.notes: StaffNote {
             note: n; view-start: root.view-start; view-span: root.view-span;
-            area-width: notes-area.width;
+            area-width: notes-area.width; center-y: root.cy;
         }
         // 播放头（红色竖线）
         Rectangle { x: (root.play-beat - root.view-start) / root.view-span * parent.width;
@@ -339,11 +340,11 @@ component ExportDialog inherits Rectangle {
             HorizontalLayout { spacing: 6px; height: 20px;
                 Rectangle { width: 18px; }
                 Text { text: "音轨"; font-size: 10px; color: #6f7b95; horizontal-stretch: 1; vertical-alignment: center; }
-                Text { text: "wav"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
-                Text { text: "flac"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
-                Text { text: "mp3"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
-                Text { text: "MIDI"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
-                Text { text: "XML"; font-size: 10px; color: #6f7b95; width: 30px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "wav"; font-size: 9px; color: #6f7b95; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "flac"; font-size: 9px; color: #6f7b95; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "mp3"; font-size: 9px; color: #6f7b95; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "MIDI"; font-size: 8px; color: #6f7b95; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: "XML"; font-size: 9px; color: #6f7b95; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
             }
             ScrollView { vertical-stretch: 1;
                 VerticalLayout { spacing: 5px;

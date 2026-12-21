@@ -115,6 +115,11 @@ python3.12 -m venv .venv
 
 ## 5. 模型权重（不随源码提交，需单独获取）
 
+> **完整的模型来源 URL、许可、SHA256 校验、下载后如何接上，见 `MODELS.md`。**
+> 一键下载脚本：`python scripts/download_models.py <demucs|beat-this|muscriptor|duet|all>`（国内可设 `HF_ENDPOINT=https://hf-mirror.com`）。
+
+简述：
+
 | 模型 | 文件 | 大小 | 用途 |
 |---|---|---|---|
 | MuScriptor large | `models/muscriptor-large/model.safetensors` + config.json | 5.1 GB | MIDI 转录 |

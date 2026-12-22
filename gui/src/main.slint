@@ -2,7 +2,7 @@ import { Button, ComboBox, ScrollView, Slider, CheckBox, LineEdit } from "std-wi
 
 export struct NoteBox { x: float, y: float, w: float, h: float, vel: float, pitch: float, start: float, end: float, }
 export struct ScoreNote { step: string, oct: int, alter: int, diatonic: int, beat: float, start: float, dur: float, beats: float, }
-export struct WaveTrack { name: string, cn: string, notes: int, duration: float, has-midi: bool, peaks: [float], volume: float, pan: float, muted: bool, solo: bool, note-busy: bool, note-pct: int, }
+export struct WaveTrack { name: string, cn: string, notes: int, duration: float, has-midi: bool, peaks: [float], volume: float, pan: float, muted: bool, solo: bool, note-busy: bool, note-pct: int, score-busy: bool, score-pct: int, }
 
 component Btn inherits Button { height: 28px; }
 
@@ -270,10 +270,11 @@ component DawTrack inherits Rectangle {
                         }
                         Rectangle {
                             width: 42px; height: 22px; border-radius: 4px;
-                            background: #2f3a52;
-                            Text { text: "乐谱"; font-size: 10px; color: #b8c4e0;
+                            background: root.info.score-busy ? #3d5a8a : #2f3a52;
+                            Text { text: root.info.score-busy ? (root.info.score-pct + "%") : "乐谱"; font-size: 10px;
+                                color: root.info.score-busy ? #a8c8ff : #b8c4e0;
                                 horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { width: 100%; height: 100%; clicked => { root.view-score(root.index); } }
+                            TouchArea { width: 100%; height: 100%; enabled: !root.info.score-busy; clicked => { root.view-score(root.index); } }
                         }
                     }
                     // 音量推子（带浮标可拖）+ dB

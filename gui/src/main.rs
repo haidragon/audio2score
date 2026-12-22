@@ -171,6 +171,8 @@ fn main() {
     let playhead: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
     // 看门狗：记录每轨 note_busy 开始时间(std::time::Instant)，超时强制清除，防止进程被中断后永久卡 95%
     let note_start: Rc<RefCell<Vec<Option<std::time::Instant>>>> = Rc::new(RefCell::new(Vec::new()));
+    // 看门狗：每轨 score_busy 开始时间（制谱卡住兜底，避免乐谱按钮永久卡百分比）
+    let score_start: Rc<RefCell<Vec<Option<std::time::Instant>>>> = Rc::new(RefCell::new(Vec::new()));
 
     // 导出弹框的每轨选择 model（含四格式勾选）
     let export_rows = Rc::new(slint::VecModel::<ExportRow>::default());
@@ -189,6 +191,7 @@ fn main() {
         let u = ui.clone(); let mx = mixer.clone(); let pend = pending_midi.clone(); let pmix = pending_mix.clone();
         let ph = playhead.clone();
         let ns = note_start.clone();
+        let scs = score_start.clone();
         let spages = score_pages.clone(); let sbeat = score_beats.clone(); let sratios = score_ratios.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
@@ -198,17 +201,30 @@ fn main() {
                 let mut tr = u.get_tracks();
                 let n = tr.row_count();
                 let mut starts = ns.borrow_mut();
+                let mut sstarts = scs.borrow_mut();
                 if starts.len() < n { starts.resize(n, None); }
+                if sstarts.len() < n { sstarts.resize(n, None); }
                 for i in 0..n {
                     if let Some(row) = tr.row_data(i) {
                         if row.note_busy {
                             let expired = match starts[i] { Some(t) => t.elapsed().as_secs() > 300, None => { starts[i]=Some(std::time::Instant::now()); false } };
                             if expired {
-                                let mut r = row; r.note_busy=false; r.note_pct=0; tr.set_row_data(i, r);
+                                let mut r = row.clone(); r.note_busy=false; r.note_pct=0; tr.set_row_data(i, r);
                                 starts[i]=None;
                                 u.set_status("音符转录超时，已重置（可重试）".into());
                             }
                         } else { starts[i]=None; }
+                        // 制谱看门狗：DuET 较慢，10 分钟兜底
+                        if let Some(row2) = tr.row_data(i) {
+                            if row2.score_busy {
+                                let expired = match sstarts[i] { Some(t) => t.elapsed().as_secs() > 600, None => { sstarts[i]=Some(std::time::Instant::now()); false } };
+                                if expired {
+                                    let mut r = row2; r.score_busy=false; r.score_pct=0; tr.set_row_data(i, r);
+                                    sstarts[i]=None;
+                                    u.set_status("制谱超时，已重置（可重试）".into());
+                                }
+                            } else { sstarts[i]=None; }
+                        }
                     }
                 }
             }
@@ -383,7 +399,7 @@ fn main() {
                             let mut pf=String::new();for ext in ["wav","flac","mp3"]{let p=format!("{}/{}.{}",od,name,ext);if PathBuf::from(&p).exists(){pf=p;break;}}
                             rows.push(WaveTrack{name:name.clone().into(),cn:s["cn"].as_str().unwrap_or(&name).into(),
                                 notes:s["notes"].as_i64().unwrap_or(0) as i32,duration:s["duration"].as_f64().unwrap_or(0.0) as f32,
-                                has_midi:hm,peaks:slint::ModelRc::new(slint::VecModel::from(peaks)),volume:1.0,pan:0.0,muted:false,solo:false,note_busy:false,note_pct:0});
+                                has_midi:hm,peaks:slint::ModelRc::new(slint::VecModel::from(peaks)),volume:1.0,pan:0.0,muted:false,solo:false,note_busy:false,note_pct:0,score_busy:false,score_pct:0});
                             nms.push(name);pths.push(pf);
                         }}
                         let cnt=nms.len();
@@ -592,6 +608,9 @@ fn main() {
             app.set_status("谱面：读取/转录中…".into());
             app.set_score_title(format!("五线谱: {}", name).into());
             app.set_note_busy(true); app.set_note_progress(0.0);
+            // 标记该轨「乐谱」按钮为制谱中（独立显示百分比，不影响「音符」按钮）
+            let mut tr = app.get_tracks();
+            if let Some(mut row) = tr.row_data(idx) { row.score_busy = true; row.score_pct = 0; tr.set_row_data(idx, row); }
         }
         *slock(sctx) = (idx, mid.clone(), audio.clone());
         let ui_done = u.clone(); let ui_prog = u.clone();
@@ -605,6 +624,9 @@ fn main() {
                     let u = up.clone();
                     let _ = slint::invoke_from_event_loop(move || if let Some(u) = u.upgrade() {
                         u.set_note_progress(pct as f32 / 100.0);
+                        // 更新该轨「乐谱」按钮的百分比
+                        let mut tr = u.get_tracks();
+                        if let Some(mut row) = tr.row_data(idx) { row.score_pct = pct; tr.set_row_data(idx, row); }
                         u.set_status(format!("谱面：{} {}%", msg, pct).into());
                     });
                 };
@@ -667,7 +689,11 @@ fn main() {
                 }
                 app.set_note_busy(false);
                 let mut tr = app.get_tracks();
-                if let Some(mut row) = tr.row_data(idx) { if ok { row.has_midi = true; } tr.set_row_data(idx, row); }
+                if let Some(mut row) = tr.row_data(idx) {
+                    if ok { row.has_midi = true; }
+                    row.score_busy = false; row.score_pct = 0;   // 制谱结束，按钮恢复「乐谱」
+                    tr.set_row_data(idx, row);
+                }
                 if !ok {
                     let e = r.get("error").and_then(|v| v.as_str()).unwrap_or("生成失败");
                     app.set_status(format!("谱面失败: {}", e).into());

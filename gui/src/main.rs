@@ -33,6 +33,22 @@ fn guard<F: FnOnce()>(tag: &'static str, f: F) {
 }
 fn slock<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
+// 在当前页锚点 [[beat, x], ...] 间线性插值，求 beat 对应的横向比例；超出范围返回 -1 隐藏
+fn interp_playhead(anchors: &[(f32, f32)], beat: f32) -> f32 {
+    if anchors.is_empty() { return -1.0; }
+    if beat < anchors[0].0 - 0.5 || beat > anchors[anchors.len() - 1].0 + 0.5 { return -1.0; }
+    for w in anchors.windows(2) {
+        if beat >= w[0].0 && beat <= w[1].0 {
+            let span = w[1].0 - w[0].0;
+            let t = if span > 0.0 { (beat - w[0].0) / span } else { 0.0 };
+            return w[0].1 + (w[1].1 - w[0].1) * t;
+        }
+    }
+    // 落在首/末锚点附近的边界
+    if beat <= anchors[0].0 { return anchors[0].1; }
+    anchors[anchors.len() - 1].1
+}
+
 // 把某页 SVG 载入 UI 的 score-img（Slint 已启用 svg feature，可直接 load_from_path）
 fn show_score_page(app: &App, pages: &[String], ratios: &[f32], page: i32) {
     let idx = (page - 1) as usize;
@@ -184,6 +200,8 @@ fn main() {
     let score_pages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let score_beats: Arc<Mutex<Vec<(f32, f32)>>> = Arc::new(Mutex::new(Vec::new()));
     let score_ratios: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    // 播放红线锚点：每页 [[beat, x_proportion], ...]，由 full_score 返回，插值定位红线
+    let score_playheads: Arc<Mutex<Vec<Vec<(f32, f32)>>>> = Arc::new(Mutex::new(Vec::new()));
     let score_ctx: Arc<Mutex<(usize, String, String)>> = Arc::new(Mutex::new((0, String::new(), String::new()))); // (idx, midi, audio)
 
     // ---- 定时器：刷新播放进度；处理待播 MIDI ----
@@ -193,6 +211,7 @@ fn main() {
         let ns = note_start.clone();
         let scs = score_start.clone();
         let spages = score_pages.clone(); let sbeat = score_beats.clone(); let sratios = score_ratios.clone();
+        let sph = score_playheads.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
             let u = match u.upgrade() { Some(u) => u, None => return };
@@ -283,6 +302,17 @@ fn main() {
                 let bpm = u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
                 let beat = pos * bpm / 60.0;
                 u.set_score_play_beat(beat as f32);
+                // 出版级谱：播放红线定位（按当前页锚点插值，与跟随开关无关）
+                if u.get_score_full_mode() {
+                    let cur = u.get_score_page() as usize;
+                    let phs = slock(&sph).clone();
+                    let x = if cur > 0 && cur <= phs.len() {
+                        interp_playhead(&phs[cur - 1], beat as f32)
+                    } else { -1.0 };
+                    u.set_score_playhead_x(x);
+                } else {
+                    u.set_score_playhead_x(-1.0);
+                }
                 if u.get_score_follow_on() {
                     let ss = u.get_score_span() as f64;
                     let scur = u.get_score_view_start() as f64;
@@ -595,6 +625,7 @@ fn main() {
         paths: &Arc<Mutex<Vec<String>>>, spages: &Arc<Mutex<Vec<String>>>,
         sbeat: &Arc<Mutex<Vec<(f32, f32)>>>, sratios: &Arc<Mutex<Vec<f32>>>,
         sctx: &Arc<Mutex<(usize, String, String)>>,
+        sph: &Arc<Mutex<Vec<Vec<(f32, f32)>>>>,
     ) {
         let dir = slock(od).clone();
         let name = slock(names).get(idx).cloned().unwrap_or_default();
@@ -614,7 +645,7 @@ fn main() {
         }
         *slock(sctx) = (idx, mid.clone(), audio.clone());
         let ui_done = u.clone(); let ui_prog = u.clone();
-        let pg = spages.clone(); let bt = sbeat.clone(); let rt = sratios.clone();
+        let pg = spages.clone(); let bt = sbeat.clone(); let rt = sratios.clone(); let phs = sph.clone();
         let mid2 = mid.clone();
         let duet = u.upgrade().map(|x| x.get_score_duet()).unwrap_or(false);
         spawn_task(
@@ -651,8 +682,25 @@ fn main() {
                     if let Some(arr) = r.get("ratios").and_then(|v| v.as_array()) {
                         for x in arr { ratios.push(x.as_f64().unwrap_or(1.4) as f32); }
                     }
+                    // 播放红线锚点：每页 [[beat, x], ...]
+                    let mut playheads = Vec::new();
+                    if let Some(arr) = r.get("playheads").and_then(|v| v.as_array()) {
+                        for page_arr in arr {
+                            let mut pa = Vec::new();
+                            if let Some(pts) = page_arr.as_array() {
+                                for pt in pts {
+                                    let b = pt.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let x = pt.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    pa.push((b, x));
+                                }
+                            }
+                            playheads.push(pa);
+                        }
+                    }
                     let n = pages.len() as i32;
                     *slock(&pg) = pages.clone(); *slock(&bt) = beats; *slock(&rt) = ratios;
+                    *slock(&phs) = playheads;
+                    app.set_score_playhead_x(-1.0);
                     app.set_score_pages(n);
                     app.set_score_full_mode(true);
                     app.set_score_zoom_pct(100.0);
@@ -705,12 +753,13 @@ fn main() {
 
     { let od=outdir.clone(); let names=names.clone(); let u=ui.clone(); let paths=paths.clone();
       let sp = score_pages.clone(); let sb = score_beats.clone(); let sr = score_ratios.clone(); let sc = score_ctx.clone();
+      let sph = score_playheads.clone();
       app.on_view_score(move |idx| {
         let u=u.clone(); let od=od.clone(); let names=names.clone(); let paths=paths.clone();
-        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone();
+        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone(); let sph=sph.clone();
         guard("view_score", move || {
             if let Some(app) = u.upgrade() {
-                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc);
+                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph);
                 app.set_view_mode(2);
             }
         });
@@ -749,12 +798,13 @@ fn main() {
     // 制谱模式切换：快速(music21) / 完整(DuET)，重新生成当前轨谱面
     { let u=ui.clone(); let od=outdir.clone(); let names=names.clone(); let paths=paths.clone();
       let sp=score_pages.clone(); let sb=score_beats.clone(); let sr=score_ratios.clone(); let sc=score_ctx.clone();
+      let sph2=score_playheads.clone();
       app.on_score_toggle_duet(move || guard("std", || if let Some(app)=u.upgrade(){
         let next=!app.get_score_duet();
         app.set_score_duet(next);
         let idx=slock(&sc).0;
         if next { app.set_status("切换完整制谱：DuET 较慢，模型为 CC BY-NC 非商用许可".into()); }
-        request_score(&u, idx, &od, &names, &paths, &sp, &sb, &sr, &sc);
+        request_score(&u, idx, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph2);
       })); }
 
     // ---- 导出弹框：每轨四格式 + 合并轨四格式 ----

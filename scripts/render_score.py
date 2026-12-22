@@ -107,9 +107,23 @@ def render_score(musicxml, out_dir, options=None):
         if ranges[i][1] < ranges[i][0]:
             ranges[i][1] = ranges[i][0]
 
+    # note id -> qstamp(拍)：用同一 toolkit 实例的 timemap（id 与 SVG 一致）
+    id2q = {}
+    try:
+        for ev in tm:
+            if not isinstance(ev, dict):
+                continue
+            q = float(ev.get("qstamp", 0.0) or 0.0)
+            for nid in ev.get("on", []) or []:
+                if nid not in id2q:
+                    id2q[nid] = q
+    except Exception:
+        pass
+
     import re as _re
     pages = []
     ratios = []  # 高/宽，供 GUI 按比例显示
+    playheads = []  # 每页: [[beat, x_proportion], ...] 供 GUI 播放红线精确定位
     for p in range(1, n_pages + 1):
         svg = tk.renderToSVG(p)
         path = dst_dir / f"score_p{p}.svg"
@@ -120,6 +134,23 @@ def render_score(musicxml, out_dir, options=None):
             ratios.append(round(float(m.group(2)) / float(m.group(1)), 4))
         else:
             ratios.append(1.4)
+
+        # 内部坐标系宽度：内层 <svg class="definition-scale" viewBox="0 0 21000 ...">，
+        # 即 pageWidth(2100) × 10。用它做分母，x/21000 才是相对整页宽度的比例。
+        vm = _re.search(r'class="definition-scale"[^>]*viewBox="0 0 ([\d.]+)', svg)
+        x_max = float(vm.group(1)) if vm else 21000.0
+        # 每个 note 的 x（notehead 内 <use x>），配 timemap 的 beat -> x 比例
+        anchors = {}
+        for nm in _re.finditer(r'<g id="(n[^"]+)" class="note">(.*?)</g>', svg, _re.S):
+            nid, body = nm.group(1), nm.group(2)
+            xu = _re.search(r'<use[^>]*x="([\d.]+)"', body)
+            if xu and nid in id2q:
+                q = id2q[nid]
+                prop = round(float(xu.group(1)) / x_max, 5)
+                # 同一拍多个音符（和弦）取最左 x，保证红线落在和弦起点
+                if q not in anchors or prop < anchors[q]:
+                    anchors[q] = prop
+        playheads.append([[round(q, 3), prop] for q, prop in sorted(anchors.items())])
 
     if ranges:
         ranges[0][0] = 0.0  # 首页从 0 拍起（timemap 首个事件常无 note id）
@@ -132,6 +163,7 @@ def render_score(musicxml, out_dir, options=None):
         "bpm": round(bpm, 2) if bpm else None,
         "count": n_pages,
         "ratios": ratios,  # 每页 height/width
+        "playheads": playheads,  # 每页 [[beat, x_proportion], ...] 播放红线定位锚点
     }
 
 

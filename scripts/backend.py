@@ -612,7 +612,7 @@ def cmd_full_score(a):
     out({"ok": True, "mode": mode_used,
          "pages": r["pages"], "page_beats": r["page_beats"],
          "total_beats": r["total_beats"], "bpm": r["bpm"],
-         "ratios": r.get("ratios", []),
+         "ratios": r.get("ratios", []), "playheads": r.get("playheads", []),
          "count": r["count"], "xml": str(xml), "name": name})
 
 

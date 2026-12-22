@@ -511,6 +511,7 @@ export component App inherits Window {
     in-out property <int> score-pages: 0;           // 总页数
     in-out property <float> score-zoom-pct: 100;    // SVG 显示缩放百分比
     in-out property <float> score-page-ratio: 1.4;  // 当前页 height/width
+    in-out property <float> score-playhead-x: -1;   // 播放红线在当前页的横向比例 0..1；<0 隐藏
     in-out property <bool> score-full-mode: true;   // true=出版级SVG, false=简化手画
     in-out property <string> score-mode-label: "快速制谱";  // 制谱模式显示
     in-out property <bool> score-duet: false;       // 是否 DuET 完整制谱
@@ -677,6 +678,12 @@ export component App inherits Window {
                                 height: sv.width * root.score-zoom-pct / 100 * root.score-page-ratio;
                                 background: #ffffff; border-radius: 2px;
                                 Image { source: root.score-img; width: 100%; height: 100%; }
+                                // 播放红线：随音乐在谱面上横向走动
+                                if root.score-playhead-x >= 0: Rectangle {
+                                    x: root.score-playhead-x * parent.width;
+                                    width: 2px; height: 100%;
+                                    background: #e5484d;
+                                }
                             }
                         }
                         // 简化手画谱（可切换回退）

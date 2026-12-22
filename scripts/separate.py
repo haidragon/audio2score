@@ -210,7 +210,12 @@ def transcribe_to_midi(arr: np.ndarray, dest: Path, sr: int):
         sys.exit(f"[错误] 缺少转录模型: {model}")
     tmp = ROOT / ".tmp" / f"_trans_{dest.stem}_{os.getpid()}.wav"
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(tmp), np.clip(arr.T, -1.0, 1.0), sr, format="WAV")
+    # soundfile 0.14 + numpy 2.5 一次性写大数组会报 UNSUPPORTED_ENCODING
+    # （小数据/分块写正常，实测 1M 帧以上必炸），改用 SoundFile 分块写
+    _w = np.clip(arr.T, -1.0, 1.0)  # [T, C]
+    with sf.SoundFile(str(tmp), "w", sr, _w.shape[1], format="WAV") as _f:
+        for _i in range(0, _w.shape[0], 1_000_000):
+            _f.write(_w[_i:_i + 1_000_000])
     env = os.environ.copy()
     env["TORCH_HOME"] = str(ROOT / ".torch")
     env["HF_HUB_OFFLINE"] = "1"

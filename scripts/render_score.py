@@ -123,7 +123,8 @@ def render_score(musicxml, out_dir, options=None):
     import re as _re
     pages = []
     ratios = []  # 高/宽，供 GUI 按比例显示
-    playheads = []  # 每页: [[beat, x_proportion], ...] 供 GUI 播放红线精确定位
+    # 每页: [[beat, x比例, 行高比例(top), 行高比例(height)], ...] 供 GUI 播放红线定位到当前行
+    playheads = []
     for p in range(1, n_pages + 1):
         svg = tk.renderToSVG(p)
         path = dst_dir / f"score_p{p}.svg"
@@ -135,22 +136,50 @@ def render_score(musicxml, out_dir, options=None):
         else:
             ratios.append(1.4)
 
-        # 内部坐标系宽度：内层 <svg class="definition-scale" viewBox="0 0 21000 ...">，
-        # 即 pageWidth(2100) × 10。用它做分母，x/21000 才是相对整页宽度的比例。
-        vm = _re.search(r'class="definition-scale"[^>]*viewBox="0 0 ([\d.]+)', svg)
+        # 内部坐标系：内层 <svg class="definition-scale" viewBox="0 0 21000 28770">，
+        # pageWidth(2100)×10。x/宽、y/高 得相对整页的比例。
+        vm = _re.search(r'class="definition-scale"[^>]*viewBox="0 0 ([\d.]+) ([\d.]+)', svg)
         x_max = float(vm.group(1)) if vm else 21000.0
-        # 每个 note 的 x（notehead 内 <use x>），配 timemap 的 beat -> x 比例
+        y_max = float(vm.group(2)) if vm else 28770.0
+
+        # 按 system（行）切分，得到每行的 y 范围（含钢琴双谱表）
+        sys_blocks = _re.split(r'(?=<g id="[^"]+" class="system">)', svg)
+        rows = []  # [(y_top, y_bottom), ...]
+        row_of_note = {}  # note id -> 行索引
+        for blk in sys_blocks:
+            if 'class="system"' not in blk[:200]:
+                continue
+            ys = [int(y) for x, y in _re.findall(r'M(\d+)\s+(\d+)', blk)]
+            if not ys:
+                continue
+            ri = len(rows)
+            top, bot = min(ys), max(ys)
+            rows.append((top, bot))
+            # 这行内所有 note 归到 ri
+            for nm in _re.finditer(r'<g id="(n[^"]+)" class="note">', blk):
+                row_of_note[nm.group(1)] = ri
+
+        # 每个 note 的 x（notehead 内 <use x>）+ 所在行，配 timemap 的 beat
         anchors = {}
         for nm in _re.finditer(r'<g id="(n[^"]+)" class="note">(.*?)</g>', svg, _re.S):
             nid, body = nm.group(1), nm.group(2)
             xu = _re.search(r'<use[^>]*x="([\d.]+)"', body)
-            if xu and nid in id2q:
+            if xu and nid in id2q and nid in row_of_note:
                 q = id2q[nid]
-                prop = round(float(xu.group(1)) / x_max, 5)
-                # 同一拍多个音符（和弦）取最左 x，保证红线落在和弦起点
-                if q not in anchors or prop < anchors[q]:
-                    anchors[q] = prop
-        playheads.append([[round(q, 3), prop] for q, prop in sorted(anchors.items())])
+                xp = round(float(xu.group(1)) / x_max, 5)
+                # 同一拍多个音符（和弦）取最左 x；行取该音符所属行
+                if q not in anchors or xp < anchors[q][0]:
+                    anchors[q] = (xp, row_of_note[nid])
+
+        out = []
+        for q, (xp, ri) in sorted(anchors.items()):
+            top, bot = rows[ri]
+            # 行上下各留一点余量（半行间距），红线覆盖整行谱表
+            pad = max(200.0, (bot - top) * 0.12)
+            y_top = round(max(0.0, (top - pad)) / y_max, 5)
+            y_h = round(min(1.0, (bot + pad) / y_max) - y_top, 5)
+            out.append([round(q, 3), xp, y_top, y_h])
+        playheads.append(out)
 
     if ranges:
         ranges[0][0] = 0.0  # 首页从 0 拍起（timemap 首个事件常无 note id）

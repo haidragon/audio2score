@@ -33,20 +33,23 @@ fn guard<F: FnOnce()>(tag: &'static str, f: F) {
 }
 fn slock<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-// 在当前页锚点 [[beat, x], ...] 间线性插值，求 beat 对应的横向比例；超出范围返回 -1 隐藏
-fn interp_playhead(anchors: &[(f32, f32)], beat: f32) -> f32 {
-    if anchors.is_empty() { return -1.0; }
-    if beat < anchors[0].0 - 0.5 || beat > anchors[anchors.len() - 1].0 + 0.5 { return -1.0; }
+// 在当前页锚点 [[beat, x, y_top, y_h], ...] 间插值，求 beat 对应的 (x, y_top, y_h)。
+// 行(y)取当前锚点所在行；播放全程都返回位置（不再依赖是否有音符），无锚点才隐藏。
+fn interp_playhead(anchors: &[(f32, f32, f32, f32)], beat: f32) -> Option<(f32, f32, f32)> {
+    if anchors.is_empty() { return None; }
+    if beat <= anchors[0].0 { return Some((anchors[0].1, anchors[0].2, anchors[0].3)); }
+    let last = anchors[anchors.len() - 1];
+    if beat >= last.0 { return Some((last.1, last.2, last.3)); }
     for w in anchors.windows(2) {
         if beat >= w[0].0 && beat <= w[1].0 {
             let span = w[1].0 - w[0].0;
             let t = if span > 0.0 { (beat - w[0].0) / span } else { 0.0 };
-            return w[0].1 + (w[1].1 - w[0].1) * t;
+            // x 在两音符间插值；y/行高取左侧锚点（同一行内一致；跨行时瞬间跳到新行）
+            let x = w[0].1 + (w[1].1 - w[0].1) * t;
+            return Some((x, w[0].2, w[0].3));
         }
     }
-    // 落在首/末锚点附近的边界
-    if beat <= anchors[0].0 { return anchors[0].1; }
-    anchors[anchors.len() - 1].1
+    Some((last.1, last.2, last.3))
 }
 
 // 把某页 SVG 载入 UI 的 score-img（Slint 已启用 svg feature，可直接 load_from_path）
@@ -200,8 +203,8 @@ fn main() {
     let score_pages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let score_beats: Arc<Mutex<Vec<(f32, f32)>>> = Arc::new(Mutex::new(Vec::new()));
     let score_ratios: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    // 播放红线锚点：每页 [[beat, x_proportion], ...]，由 full_score 返回，插值定位红线
-    let score_playheads: Arc<Mutex<Vec<Vec<(f32, f32)>>>> = Arc::new(Mutex::new(Vec::new()));
+    // 播放红线锚点：每页 [[beat, x, y_top, y_h], ...]，由 full_score 返回，插值定位红线到当前行
+    let score_playheads: Arc<Mutex<Vec<Vec<(f32, f32, f32, f32)>>>> = Arc::new(Mutex::new(Vec::new()));
     let score_ctx: Arc<Mutex<(usize, String, String)>> = Arc::new(Mutex::new((0, String::new(), String::new()))); // (idx, midi, audio)
 
     // ---- 定时器：刷新播放进度；处理待播 MIDI ----
@@ -302,14 +305,21 @@ fn main() {
                 let bpm = u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
                 let beat = pos * bpm / 60.0;
                 u.set_score_play_beat(beat as f32);
-                // 出版级谱：播放红线定位（按当前页锚点插值，与跟随开关无关）
+                // 出版级谱：播放红线定位（按当前页锚点插值，与跟随开关无关；播放全程都显示）
                 if u.get_score_full_mode() {
                     let cur = u.get_score_page() as usize;
                     let phs = slock(&sph).clone();
-                    let x = if cur > 0 && cur <= phs.len() {
+                    let pos3 = if cur > 0 && cur <= phs.len() {
                         interp_playhead(&phs[cur - 1], beat as f32)
-                    } else { -1.0 };
-                    u.set_score_playhead_x(x);
+                    } else { None };
+                    match pos3 {
+                        Some((x, y, h)) => {
+                            u.set_score_playhead_x(x);
+                            u.set_score_playhead_y(y);
+                            u.set_score_playhead_h(h);
+                        }
+                        None => u.set_score_playhead_x(-1.0),
+                    }
                 } else {
                     u.set_score_playhead_x(-1.0);
                 }
@@ -625,7 +635,7 @@ fn main() {
         paths: &Arc<Mutex<Vec<String>>>, spages: &Arc<Mutex<Vec<String>>>,
         sbeat: &Arc<Mutex<Vec<(f32, f32)>>>, sratios: &Arc<Mutex<Vec<f32>>>,
         sctx: &Arc<Mutex<(usize, String, String)>>,
-        sph: &Arc<Mutex<Vec<Vec<(f32, f32)>>>>,
+        sph: &Arc<Mutex<Vec<Vec<(f32, f32, f32, f32)>>>>,
     ) {
         let dir = slock(od).clone();
         let name = slock(names).get(idx).cloned().unwrap_or_default();
@@ -682,7 +692,7 @@ fn main() {
                     if let Some(arr) = r.get("ratios").and_then(|v| v.as_array()) {
                         for x in arr { ratios.push(x.as_f64().unwrap_or(1.4) as f32); }
                     }
-                    // 播放红线锚点：每页 [[beat, x], ...]
+                    // 播放红线锚点：每页 [[beat, x, y_top, y_h], ...]
                     let mut playheads = Vec::new();
                     if let Some(arr) = r.get("playheads").and_then(|v| v.as_array()) {
                         for page_arr in arr {
@@ -691,7 +701,9 @@ fn main() {
                                 for pt in pts {
                                     let b = pt.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                                     let x = pt.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                                    pa.push((b, x));
+                                    let yt = pt.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let yh = pt.get(3).and_then(|v| v.as_f64()).unwrap_or(0.18) as f32;
+                                    pa.push((b, x, yt, yh));
                                 }
                             }
                             playheads.push(pa);

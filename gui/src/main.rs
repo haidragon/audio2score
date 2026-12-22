@@ -306,9 +306,17 @@ fn main() {
                         u.set_roll_start(new_start as f32);
                     }
                 }
-                // 五线谱：当前播放拍 = 秒 * bpm/60
-                let bpm = u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
-                let beat = pos * bpm / 60.0;
+                // 五线谱：按播放进度比例对齐谱面拍。
+                // 转录 MIDI 的 bpm 常与音频实际速度不符（本例谱面 47 拍按 154bpm 需 18s，音频仅 10s），
+                // 用 bpm 硬换算会让红线永远落后于音乐；改用 pos/total 进度 * 谱面总拍，
+                // 保证音频播完时红线正好走到谱末，全程与播放对齐。
+                let total_beats = { let sb = slock(&sbeat); sb.last().map(|r| r.1 as f64).unwrap_or(0.0) };
+                let beat = if total > 0.0 && total_beats > 0.0 {
+                    (pos / total).clamp(0.0, 1.0) * total_beats
+                } else {
+                    let bpm = u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
+                    pos * bpm / 60.0
+                };
                 u.set_score_play_beat(beat as f32);
                 // 出版级谱：播放红线定位（按当前页锚点插值，与跟随开关无关；播放全程都显示）
                 if u.get_score_full_mode() {

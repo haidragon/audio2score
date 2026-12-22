@@ -422,12 +422,18 @@ def cmd_view_midi(a):
     import soundfile as sf
     mid = resolve(a["midi"])
     audio = resolve(a.get("audio", ""))
-    cached = mid.exists()
+    cached = mid.exists() and mid.stat().st_size > 0
     if cached:
-        log("使用缓存的 MIDI（秒开）", 100)
+        # 进度必须单调递增：不要先报 100% 再回落 95%（用户会以为"卡在 95 回到解放前"）
+        log("读取缓存的 MIDI…", 40)
     else:
         if not audio or not audio.exists():
             out({"ok": False, "error": "缺少 MIDI 且无对应音轨音频"})
+            return
+        import shutil
+        free = shutil.disk_usage(str(mid.parent) if mid.parent.exists() else str(ROOT)).free
+        if free < 50 * 1024 * 1024:
+            out({"ok": False, "error": f"磁盘空间不足（剩余 {free/1024/1024:.0f} MB），无法生成 MIDI，请先清理空间"})
             return
         log("等待转录队列…", 5)
         _TRANSCRIBE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -440,15 +446,19 @@ def cmd_view_midi(a):
             log("加载转录模型（首次较慢）…", 20)
             mid.parent.mkdir(parents=True, exist_ok=True)
             transcribe_to_midi(data.T, mid, sr)
+            # 盘满时可能留下 0 字节残留文件，必须清掉否则以后一直被当成缓存
+            if mid.exists() and mid.stat().st_size == 0:
+                mid.unlink()
             log("转录完成", 90)
         finally:
             _fcntl.flock(_lf, _fcntl.LOCK_UN)
             _lf.close()
-    if not mid.exists():
-        out({"ok": False, "error": "转录未生成 MIDI"})
+    if not mid.exists() or mid.stat().st_size == 0:
+        out({"ok": False, "error": "转录未生成有效 MIDI（可能是磁盘空间不足）"})
         return
     log("解析音符…", 95)
     notes = _notes_from(mido.MidiFile(str(mid)))
+    log("音符就绪", 100)
     out({"ok": True, "notes": notes, "count": len(notes), "cached": cached,
          "range": [min((n["pitch"] for n in notes), default=0),
                    max((n["pitch"] for n in notes), default=0)]})
@@ -610,12 +620,13 @@ def cmd_full_score(a):
 
     # 谱面 tempo（记谱拍速）通常只有音乐真实速度的一半（记谱按八分网格双倍密度）。
     # 红线必须用【音频检测的真实记谱速度】换算，才能与实际播放严格对齐。
-    real_bpm = None
-    try:
-        from align_midi_time import read_cached_bpm
-        real_bpm = read_cached_bpm()   # 转录时已检测并缓存（如 315.79）
-    except Exception:
-        pass
+    real_bpm = _stable_bpm()           # 全局速度基准，提取时锁定，不被后续检测覆盖
+    if not real_bpm:
+        try:
+            from align_midi_time import read_cached_bpm
+            real_bpm = read_cached_bpm()   # 转录时已检测并缓存（如 315.79）
+        except Exception:
+            pass
     if not real_bpm and audio:
         try:
             from align_midi_time import detect_bpm
@@ -897,37 +908,117 @@ def cmd_export(a):
          "hint": "若缺 MIDI/MusicXML，请先点该轨「音符/乐谱」按钮生成 MIDI（已串行，不会加载多份模型）" if missing else ""})
 
 
-def cmd_set_tempo(a):
-    """修改产物目录内所有 MIDI 的 tempo 标记（不改音符绝对时间）。
+def _stable_bpm():
+    """全局速度基准：优先用提取时锁定的值，避免后续检测覆盖。"""
+    import os
+    p = os.environ.get("A2S_BASE_BPM_CACHE")
+    if p:
+        try:
+            v = float(Path(p).read_text().strip())
+            if v > 0:
+                return v
+        except Exception:
+            pass
+    return None
 
-    apply_all=true 时同时按 tempo 比例重排音符 tick，保持绝对秒不变（全分轨同步变速）；
-    apply_all=false 只改 tempo 标记（音符 tick 不变，播放速度随 tempo 变）。
+
+def cmd_music_meta(a):
+    """读取产物目录的真实音乐参数：音频检测 BPM（记谱值）+ MIDI 拍号。
+
+    这两个值是界面「拍号 / 速度」的默认显示值，均由项目自身解析得到，不写死。
+    """
+    import mido
+    d = resolve(a["dir"]) if a.get("dir") else None
+    real_bpm = a.get("real_bpm")
+    try:
+        real_bpm = float(real_bpm) if real_bpm else None
+    except (TypeError, ValueError):
+        real_bpm = None
+    if not real_bpm:
+        real_bpm = _stable_bpm()
+    if not real_bpm:
+        try:
+            from align_midi_time import read_cached_bpm
+            real_bpm = read_cached_bpm()
+        except Exception:
+            pass
+    if not real_bpm and a.get("audio"):
+        try:
+            from align_midi_time import detect_bpm
+            real_bpm = detect_bpm(resolve(a["audio"])) * 2.0
+        except Exception:
+            pass
+    notation_bpm = None
+    sig = "4/4"
+    sig_found = False
+    if d and d.exists():
+        for p in sorted(d.glob("*.mid")):
+            if p.name.startswith("._") or "合并" in p.name:
+                continue
+            try:
+                m = mido.MidiFile(str(p))
+            except Exception:
+                continue
+            for tr in m.tracks:
+                for msg in tr:
+                    if msg.type == "set_tempo" and notation_bpm is None:
+                        notation_bpm = mido.tempo2bpm(msg.tempo)
+                    if msg.type == "time_signature" and not sig_found:
+                        sig = f"{msg.numerator}/{msg.denominator}"
+                        sig_found = True
+    out({"ok": True, "real_bpm": round(float(real_bpm), 2) if real_bpm else None,
+         "notation_bpm": round(notation_bpm, 2) if notation_bpm else None,
+         "time_signature": sig, "time_signature_found": sig_found})
+
+
+def cmd_set_tempo(a):
+    """全局参数：修改产物目录内所有 MIDI 的 tempo / 拍号标记。
+
+    音符 tick 保持不动 → 所有分轨的 MIDI 播放速度随 tempo 一起变化。
+    音频分轨的实际变速由 GUI 通过 rodio 的 sink.set_speed 同步执行。
+    bpm 可省略（只改拍号）；timesig 可省略（只改速度）。
     """
     import mido
     d = resolve(a["dir"])
-    bpm = float(a["bpm"])
-    apply_all = bool(a.get("apply_all", False))
-    old_bpm = float(a.get("old_bpm", bpm)) or bpm
-    new_tempo = mido.bpm2tempo(bpm)
+    bpm = float(a["bpm"]) if a.get("bpm") else None
+    timesig = str(a.get("timesig") or "").strip()
+    if bpm is None and not timesig:
+        out({"ok": False, "error": "缺少 bpm 或 timesig"})
+        return
+    num = den = None
+    if timesig:
+        try:
+            num, den = (int(x) for x in timesig.split("/"))
+            if not (1 <= num <= 32 and den in (2, 4, 8, 16)):
+                raise ValueError
+        except Exception:
+            out({"ok": False, "error": f"无效拍号: {timesig}"})
+            return
+    new_tempo = mido.bpm2tempo(bpm) if bpm else None
     changed = []
     for p in sorted(d.glob("*.mid")):
         if p.name.startswith("._") or "合并" in p.name:
             continue
         m = mido.MidiFile(str(p))
-        ratio = old_bpm / bpm if (apply_all and bpm > 0) else 1.0
         for tr in m.tracks:
             for msg in tr:
-                if msg.type == "set_tempo":
+                if new_tempo and msg.type == "set_tempo":
                     msg.tempo = new_tempo
-                if apply_all and msg.type in ("note_on", "note_off"):
-                    msg.time = max(0, int(round(msg.time * ratio)))
-        # 骨架轨没有 tempo 时也补一个
-        if m.tracks and not any(x.type == "set_tempo" for x in m.tracks[0]):
-            m.tracks[0].insert(0, mido.MetaMessage("set_tempo", tempo=new_tempo, time=0))
+                if num and msg.type == "time_signature":
+                    msg.numerator, msg.denominator = num, den
+        # 骨架轨缺少标记时补一个，确保全局参数对所有轨生效
+        if m.tracks:
+            head = m.tracks[0]
+            if new_tempo and not any(x.type == "set_tempo" for x in head):
+                head.insert(0, mido.MetaMessage("set_tempo", tempo=new_tempo, time=0))
+            if num and not any(x.type == "time_signature" for x in head):
+                head.insert(0, mido.MetaMessage("time_signature", numerator=num,
+                                                denominator=den, clocks_per_click=24,
+                                                notated_32nd_notes_per_beat=8, time=0))
         m.save(str(p))
         changed.append(p.name)
-    log(f"BPM 已设为 {bpm:.1f}", 100)
-    out({"ok": True, "bpm": bpm, "changed": changed})
+    log(f"全局参数已更新: BPM={bpm or '-'} 拍号={timesig or '-'}", 100)
+    out({"ok": True, "bpm": bpm, "timesig": timesig or None, "changed": changed})
 
 
 def main():
@@ -946,6 +1037,7 @@ def main():
         "list_stems": cmd_list_stems, "separate": cmd_separate, "merge": cmd_merge,
         "waveform": cmd_waveform, "waveforms": cmd_waveforms, "midi_notes": cmd_midi_notes,
         "render_midi": cmd_render_midi, "export": cmd_export, "set_tempo": cmd_set_tempo,
+        "music_meta": cmd_music_meta,
         "view_midi": cmd_view_midi, "score_notes": cmd_score_notes,
         "full_score": cmd_full_score,
     }

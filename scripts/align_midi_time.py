@@ -25,8 +25,9 @@ import mido
 ROOT = Path(os.environ.get("A2S_ROOT", Path(__file__).resolve().parent.parent))
 TPQ = 480
 
-# 检测到的真实速度缓存（秒、检测值、记谱值），供 separate.py 复用
-_CACHE = ROOT / ".tmp" / "detected_bpm.txt"
+# 检测到的真实速度缓存（秒、检测值、记谱值），供 separate.py 复用。
+# A2S_BPM_CACHE 由 GUI 显式传入，保证 App bundle 内也读写项目 .tmp 的同一份缓存。
+_CACHE = Path(os.environ.get("A2S_BPM_CACHE", ROOT / ".tmp" / "detected_bpm.txt"))
 
 
 def detect_bpm(audio: Path) -> float:

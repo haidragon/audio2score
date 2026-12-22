@@ -74,6 +74,14 @@ fn show_score_page(app: &App, pages: &[String], ratios: &[f32], page: i32) {
     }
 }
 
+// 音轨列表可能被提取回调整表重建，按名字找行比按下标可靠
+fn track_row_by_name(tr: &slint::ModelRc<WaveTrack>, name: &str) -> Option<usize> {
+    for i in 0..tr.row_count() {
+        if let Some(r) = tr.row_data(i) { if r.name.as_str() == name { return Some(i); } }
+    }
+    None
+}
+
 fn spawn_task<F, T, D>(work: F, done: D)
 where F: FnOnce() -> T + Send + 'static, T: Send + 'static, D: FnOnce(T) + Send + 'static {
     std::thread::spawn(move || { let r = work(); let _ = slint::invoke_from_event_loop(move || guard("task_done", move || done(r))); });
@@ -84,6 +92,8 @@ where F: Fn(i32, String) {
     use std::io::BufRead;
     let mut child = match Command::new(PY).arg(BACKEND).arg(cmd)
         .env("HF_HUB_OFFLINE", "1").env("TORCH_HOME", format!("{}/.torch", ROOT)).env("TMPDIR", format!("{}/.tmp", ROOT))
+        .env("A2S_BPM_CACHE", format!("{}/.tmp/detected_bpm.txt", ROOT))
+        .env("A2S_BASE_BPM_CACHE", format!("{}/.tmp/global_base_bpm.txt", ROOT))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c, Err(e) => return serde_json::json!({"ok": false, "error": format!("无法启动后端: {}", e)}),
     };
@@ -140,6 +150,7 @@ struct Mixer {
     solo: Vec<bool>,
     total_sec: f64,
     playing: bool,
+    speed: f32,   // 全局播放速度倍率（1.0=解析出的真实速度）
 }
 type MixerRef = Rc<RefCell<Option<Mixer>>>;
 
@@ -158,6 +169,8 @@ fn rebuild_mixer(m: &mut Mixer, start: Duration, play: bool) {
             if let Ok(dec) = Decoder::try_from(f) {
                 sink.append(VolumeSource { inner: dec, vol: m.vols[i].clone(), pan: m.pans[i].clone(), idx: 0 });
                 if !start.is_zero() { let _ = sink.try_seek(start); }
+                // 全局速度对每条音轨都生效（重建后保持一致）
+                sink.set_speed(m.speed);
                 // 关键：Sink 创建后默认就是播放态，必须显式 pause！否则提取完自动播。
                 if play { sink.play(); } else { sink.pause(); }
                 m.sinks.push(Some(sink));
@@ -194,6 +207,15 @@ fn main() {
     let pending_mix: Arc<Mutex<Option<(Vec<String>, f64)>>> = Arc::new(Mutex::new(None));
     // 独立播放头（秒）：不依赖 sink 生命周期，保证竖线常显、点击可定位
     let playhead: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
+    // 重型任务队列（音符转录 + 出版谱制谱）：用户点击只入队，timer 严格串行派发。
+    // 队项 = (轨序号, 类型)，类型 1=音符转录(view_midi) 2=出版谱制谱(full_score)。
+    // MuScriptor 是 5.1G 模型，并发会抢文件锁、进度串台并卡在 95%；两类任务共用同一把闸门。
+    let trans_queue: Arc<Mutex<Vec<(i32, i32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let trans_running: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let trans_active: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
+    let trans_dispatch: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
+    // 手动翻页时间戳：短时间冷却自动翻页，避免播放时用户手翻被定时器抢回去
+    let manual_page_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
     // 看门狗：记录每轨 note_busy 开始时间(std::time::Instant)，超时强制清除，防止进程被中断后永久卡 95%
     let note_start: Rc<RefCell<Vec<Option<std::time::Instant>>>> = Rc::new(RefCell::new(Vec::new()));
     // 看门狗：每轨 score_busy 开始时间（制谱卡住兜底，避免乐谱按钮永久卡百分比）
@@ -214,6 +236,11 @@ fn main() {
     // 音频检测的真实记谱 bpm（红线按此把播放秒数换算成谱面拍，严格对齐实际速度）
     let score_real_bpm: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
     let score_ctx: Arc<Mutex<(usize, String, String)>> = Arc::new(Mutex::new((0, String::new(), String::new()))); // (idx, midi, audio)
+    // 全局音乐参数：base_bpm 是音频解析出的真实记谱速度（默认显示值，红线换算基准）；
+    // speed_factor = 当前显示 BPM / base_bpm，作用于全部音轨、音符与谱面播放。
+    let base_bpm: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
+    let speed_factor: Arc<Mutex<f32>> = Arc::new(Mutex::new(1.0));
+    let bpm_manual: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));  // 用户是否手动改过速度
 
     // ---- 定时器：刷新播放进度；处理待播 MIDI ----
     {
@@ -223,10 +250,14 @@ fn main() {
         let scs = score_start.clone();
         let spages = score_pages.clone(); let sbeat = score_beats.clone(); let sratios = score_ratios.clone();
         let sph = score_playheads.clone(); let srbp = score_real_bpm.clone();
+        let sf = speed_factor.clone();
+        let tq = trans_queue.clone(); let tq_run = trans_running.clone(); let tq_disp = trans_dispatch.clone();
+        let trun_wd = trans_running.clone(); let tact_wd = trans_active.clone();
+        let mpa = manual_page_at.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
             let u = match u.upgrade() { Some(u) => u, None => return };
-            // 看门狗：note_busy 超过 5 分钟强制清除（转录进程被中断时的兜底）
+            // 看门狗：note_busy 超过 10 分钟强制清除（转录进程被中断时的兜底；大模型首次加载较慢，别误杀）
             {
                 let mut tr = u.get_tracks();
                 let n = tr.row_count();
@@ -236,26 +267,40 @@ fn main() {
                 if sstarts.len() < n { sstarts.resize(n, None); }
                 for i in 0..n {
                     if let Some(row) = tr.row_data(i) {
-                        if row.note_busy {
-                            let expired = match starts[i] { Some(t) => t.elapsed().as_secs() > 300, None => { starts[i]=Some(std::time::Instant::now()); false } };
+                        // 排队中的行（note_pct < 0）不参与超时计时，等派发后才开始计时
+                        if row.note_busy && row.note_pct >= 0 {
+                            let expired = match starts[i] { Some(t) => t.elapsed().as_secs() > 600, None => { starts[i]=Some(std::time::Instant::now()); false } };
                             if expired {
                                 let mut r = row.clone(); r.note_busy=false; r.note_pct=0; tr.set_row_data(i, r);
                                 starts[i]=None;
-                                u.set_status("音符转录超时，已重置（可重试）".into());
+                                *slock(&trun_wd)=false;   // 超时重置：释放队列，让下一个任务继续
+                                *slock(&tact_wd)=None;
+                                u.set_status("音符转录超时，已重置，队列继续（可重试）".into());
                             }
                         } else { starts[i]=None; }
-                        // 制谱看门狗：DuET 较慢，10 分钟兜底
+                        // 制谱看门狗：DuET 较慢，10 分钟兜底；排队中的行（score_pct < 0）不计时
                         if let Some(row2) = tr.row_data(i) {
-                            if row2.score_busy {
+                            if row2.score_busy && row2.score_pct >= 0 {
                                 let expired = match sstarts[i] { Some(t) => t.elapsed().as_secs() > 600, None => { sstarts[i]=Some(std::time::Instant::now()); false } };
                                 if expired {
                                     let mut r = row2; r.score_busy=false; r.score_pct=0; tr.set_row_data(i, r);
                                     sstarts[i]=None;
-                                    u.set_status("制谱超时，已重置（可重试）".into());
+                                    *slock(&trun_wd)=false;   // 制谱超时也要放行队列
+                                    *slock(&tact_wd)=None;
+                                    u.set_status("制谱超时，已重置，队列继续（可重试）".into());
                                 }
                             } else { sstarts[i]=None; }
                         }
                     }
+                }
+            }
+            // 严格串行派发转录队列：上一个 backend 进程结束后才启动下一个
+            if !*slock(&tq_run) {
+                let next = { let mut q=slock(&tq); if q.is_empty(){None}else{Some(q.remove(0))} };
+                if let Some((idx, kind))=next {
+                    *slock(&tq_disp)=kind;
+                    // 只有 timer 的内部派发才真正启动后端；一次只存在一个重型 backend 进程
+                    if kind==1 { u.invoke_view(idx); } else { u.invoke_view_score(idx); }
                 }
             }
             // 提取完成：构建混音器（UI 线程）
@@ -263,7 +308,8 @@ fn main() {
                 if let Ok(stream) = OutputStreamBuilder::open_default_stream() {
                     let vols = (0..paths.len()).map(|_| Arc::new(Mutex::new(1.0f32))).collect();
                     let pans = (0..paths.len()).map(|_| Arc::new(Mutex::new(0.0f32))).collect();
-                    let mut m = Mixer { stream, sinks: Vec::new(), paths: paths.clone(), vols, pans, muted: vec![false; paths.len()], solo: vec![false; paths.len()], total_sec: total, playing: false };
+                    let mut m = Mixer { stream, sinks: Vec::new(), paths: paths.clone(), vols, pans, muted: vec![false; paths.len()], solo: vec![false; paths.len()], total_sec: total, playing: false, speed: 1.0 };
+                    m.speed = *slock(&sf);
                     rebuild_mixer(&mut m, Duration::ZERO, false);
                     *slock(&ph) = 0.0;  // 新提取：播放头归零，绝不自播
                     *mx.borrow_mut() = Some(m);
@@ -275,27 +321,30 @@ fn main() {
                     let dec = File::open(&wav).ok().and_then(|f| Decoder::try_from(f).ok());
                     if let (Some(dec), Some(m)) = (dec, mx.borrow().as_ref()) {
                         let sink = Sink::connect_new(m.stream.mixer());
-                        sink.append(dec); sink.play();
+                        sink.append(dec); sink.set_speed(*slock(&sf)); sink.play();
                         std::mem::forget(sink); // 让 MIDI 试听持续播放
                     }
                 });
                 u.set_status(format!("MIDI 试听：{} ({} 音符)", nm, notes).into());
             }
             if let Some(ref mut m) = *mx.borrow_mut() {
-                let total = m.total_sec;
-                // 播放中：从 sink 读真实位置；播完：检测并停在末尾（竖线保持在最右）
+                let total = m.total_sec;              // 源音频时长（不随全局速度变化）
+                let factor = *slock(&sf) as f64;
+                let out_total = if factor > 0.0 { total / factor } else { total };
+                // rodio 的 get_pos 是【输出时间】，真实音源位置 = 输出时间 × 倍率。
+                // 旧版直接拿 get_pos 当音源秒数，导致改全局速度后红线/进度完全不变。
                 if m.playing {
                     if let Some(first) = m.sinks.iter().flatten().next() {
                         if first.empty() {
-                            // 播完：停到末尾，播放头不消失
                             m.playing = false;
-                            *slock(&ph) = total;
+                            *slock(&ph) = out_total;   // 播完停在输出时间末尾
                         } else {
                             *slock(&ph) = first.get_pos().as_secs_f64();
                         }
                     }
                 }
-                let pos = *slock(&ph);
+                let out_pos = *slock(&ph);
+                let pos = (out_pos * factor).min(total);  // 源音频秒数：UI/卷帘/谱面统一用这个
                 u.set_play_pos(if total > 0.0 { (pos / total).clamp(0.0, 1.0) as f32 } else { 0.0 });
                 u.set_play_sec(pos as f32);
                 u.set_is_playing(m.playing);
@@ -313,7 +362,7 @@ fn main() {
                 // 谱面 tempo（如 154.86）通常只有音乐真实速度的一半（记谱按八分网格双倍密度），
                 // 用它会让红线只走一半；真实 bpm（如 315.79，来自 detect_bpm 缓存）才与实际播放严格对齐。
                 let real_bpm = { let b = *slock(&srbp); if b > 0.0 { b } else {
-                    u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0) * 2.0 } };
+                    u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0) } };
                 let beat = pos * real_bpm / 60.0;
                 u.set_score_play_beat(beat as f32);
                 // 出版级谱：播放红线定位（按当前页锚点插值，与跟随开关无关；播放全程都显示）
@@ -358,19 +407,35 @@ fn main() {
                     if beat > scur + ss * 0.8 || beat < scur {
                         u.set_score_view_start((beat - ss * 0.2).max(0.0) as f32);
                     }
-                    // 出版级谱：播放拍超过当前页末拍则自动翻页
-                    if u.get_score_full_mode() {
-                        let beats = slock(&sbeat);
-                        let cur = u.get_score_page() as usize;
-                        if cur > 0 && cur <= beats.len() {
-                            let page_end = beats[cur - 1].1 as f64;
-                            if beat > page_end && cur < beats.len() {
-                                drop(beats);
-                                let pages = slock(&spages).clone();
-                                let ratios = slock(&sratios).clone();
-                                show_score_page(&u, &pages, &ratios, (cur + 1) as i32);
+                }
+                // 出版级谱：播放时自动切到当前拍所在页。
+                // 与「跟随播放」开关无关（该开关只管简化谱卷帘），否则制谱后默认关闭就永远不翻页。
+                let manual_recent = slock(&mpa).map(|t| t.elapsed().as_secs() < 3).unwrap_or(false);
+                if u.get_score_full_mode() && u.get_is_playing() && !manual_recent {
+                    let beats = slock(&sbeat);
+                    let cur = u.get_score_page() as usize;
+                    let mut target = 0usize;
+                    for (i, (a, z)) in beats.iter().enumerate() {
+                        if beat >= *a as f64 - 0.01 && beat <= *z as f64 + 0.01 { target = i + 1; break; }
+                    }
+                    // 落在相邻页之间的空隙：只有明显离开当前页（>0.5 拍）才归到最近页，避免边界抖动
+                    if target == 0 && !beats.is_empty() && cur > 0 && cur <= beats.len() {
+                        let (a, z) = (beats[cur - 1].0 as f64, beats[cur - 1].1 as f64);
+                        if beat > z + 0.5 || beat < a - 0.5 {
+                            let mut best = (0usize, f64::MAX);
+                            for (i, (pa, pz)) in beats.iter().enumerate() {
+                                let d = if beat < *pa as f64 { *pa as f64 - beat }
+                                    else if beat > *pz as f64 { beat - *pz as f64 } else { 0.0 };
+                                if d < best.1 { best = (i + 1, d); }
                             }
+                            target = best.0;
                         }
+                    }
+                    if target > 0 && target != cur {
+                        drop(beats);
+                        let pages = slock(&spages).clone();
+                        let ratios = slock(&sratios).clone();
+                        if target <= pages.len() { show_score_page(&u, &pages, &ratios, target as i32); }
                     }
                 }
             }
@@ -407,12 +472,15 @@ fn main() {
         let model = model.clone(); let format = format.clone();
         let names = names.clone(); let paths = paths.clone();
         let mx = mixer.clone(); let pmix_outer = pending_mix.clone();
+        let bb_outer = base_bpm.clone(); let bm_outer = bpm_manual.clone(); let srb_outer = score_real_bpm.clone();
         app.on_extract(move || {
             let u = u.clone(); let ap = ap.clone(); let od = od.clone(); let model = model.clone(); let format = format.clone();
             let names = names.clone(); let paths = paths.clone(); let mx = mx.clone(); let pmix_outer = pmix_outer.clone();
+            let bb = bb_outer.clone(); let bm = bm_outer.clone(); let srb = srb_outer.clone();
             guard("extract", move || {
                 let audio = slock(&ap).clone();
                 if audio.is_empty() { if let Some(u)=u.upgrade(){u.set_status("请先选择 MP3".into());} return; }
+                *slock(&bm) = false;  // 新一轮提取：速度恢复为解析出的真实值
                 let fmt = slock(&format).clone();
                 let mdl = "6s";  // 固定全 6 轨，无需选择
                 let midi_on = u.upgrade().map(|x| x.get_midi_on()).unwrap_or(false);
@@ -423,9 +491,10 @@ fn main() {
                 if let Some(m) = mx.borrow_mut().as_mut() { for s in m.sinks.iter().flatten(){s.stop();} m.playing=false; }
                 *mx.borrow_mut() = None;
                 let payload = serde_json::json!({"audio":audio,"outdir":out,"model":mdl,"format":fmt,"midi":midi_on,"shifts":1});
-                let ub = u.clone(); let odb = od.clone(); let nb = names.clone(); let pb = paths.clone();
-                let up = u.clone(); let pmix = pmix_outer.clone();
-                spawn_task(
+                        let ub = u.clone(); let odb = od.clone(); let nb = names.clone(); let pb = paths.clone();
+                        let up = u.clone(); let pmix = pmix_outer.clone();
+                        let au = audio.clone(); let bb2 = bb.clone(); let bm2 = bm.clone(); let srb2 = srb.clone();
+                        spawn_task(
                     move || {
                         let cb = up.clone();
                         let prog = move |pct:i32,msg:String| { let u=cb.clone();
@@ -451,7 +520,32 @@ fn main() {
                         }
                         let od = r["outdir"].as_str().unwrap_or("").to_string();
                         *slock(&odb) = od.clone();
-                        if let Some(b)=r.get("bpm").and_then(|v|v.as_f64()){if let Some(u)=ub.upgrade(){u.set_bpm(format!("{:.1}",b).into());}}
+                        // 提取时锁定全局速度基准：后续任何检测/制谱都不能覆盖它。
+                        if let Some(b)=r.get("bpm").and_then(|v| v.as_f64()) {
+                            if b > 0.0 {
+                                let _ = std::fs::write(format!("{}/.tmp/global_base_bpm.txt", ROOT), format!("{:.4}\n", b));
+                                let _ = std::fs::write(format!("{}/.tmp/global_bpm.txt", ROOT), format!("{:.4}\n", b));
+                                *slock(&bb2) = b;
+                            }
+                        }
+                        // 全局拍号 / 速度：默认显示【解析出的真实值】（音频检测 + MIDI 拍号）。
+                        { let u3=ub.clone(); let od3=od.clone(); let bb3=bb2.clone(); let bm3=bm2.clone(); let srb3=srb2.clone();
+                          spawn_task(
+                            move || call_backend("music_meta", serde_json::json!({"dir":od3,"audio":au}), None::<fn(i32,String)>),
+                            move |meta| if let Some(u)=u3.upgrade() {
+                                if let Some(rb)=meta.get("real_bpm").and_then(|v|v.as_f64()) {
+                                    if rb>0.0 {
+                                        *slock(&bb3)=rb; *slock(&bm3)=false; *slock(&srb3)=rb;
+                                        u.set_bpm(format!("{:.1}",rb).into());
+                                        u.set_bpm_value(rb as f32);
+                                    }
+                                }
+                                if let Some(s)=meta.get("time_signature").and_then(|v|v.as_str()) {
+                                    if !s.is_empty() { u.set_time_signature(s.into()); }
+                                }
+                            },
+                          );
+                        }
                         let gmax = wavs.get("duration").and_then(|v|v.as_f64()).unwrap_or(0.0);
                         let mut wmap: HashMap<String,Vec<f32>>=HashMap::new();
                         if let Some(arr)=wavs.get("tracks").and_then(|v|v.as_array()){for w in arr{
@@ -460,15 +554,30 @@ fn main() {
                             wmap.insert(nm,pk);
                         }}
                         let mut rows=Vec::new();let mut nms=Vec::new();let mut pths=Vec::new();
+                        // 重建音轨列表时继承仍在进行的转录/制谱状态（按名字匹配），
+                        // 否则新一轮提取完成会把 95% 之类的进度直接清掉（"回到解放前"）。
+                        let mut inherited: HashMap<String,(bool,i32,bool,i32)> = HashMap::new();
+                        if let Some(u)=ub.upgrade() {
+                            let old=u.get_tracks();
+                            for i in 0..old.row_count() {
+                                if let Some(r)=old.row_data(i) {
+                                    if r.note_busy || r.score_busy {
+                                        inherited.insert(r.name.to_string(), (r.note_busy, r.note_pct, r.score_busy, r.score_pct));
+                                    }
+                                }
+                            }
+                        }
                         if let Some(arr)=list.get("stems").and_then(|v|v.as_array()){for s in arr{
                             let name=s["name"].as_str().unwrap_or("").to_string();
                             let hm=s.get("mid").and_then(|v|v.as_str()).map(|x|!x.is_empty()).unwrap_or(false);
                             let peaks=wmap.get(&name).cloned().unwrap_or_default();
                             // 优先 wav：rodio 的 flac/mp3 解码器不支持 seek，只有 wav 可跳转/重播
                             let mut pf=String::new();for ext in ["wav","flac","mp3"]{let p=format!("{}/{}.{}",od,name,ext);if PathBuf::from(&p).exists(){pf=p;break;}}
+                            let (nbusy,npct,sbusy,spct)=inherited.get(&name).copied().unwrap_or((false,0,false,0));
                             rows.push(WaveTrack{name:name.clone().into(),cn:s["cn"].as_str().unwrap_or(&name).into(),
                                 notes:s["notes"].as_i64().unwrap_or(0) as i32,duration:s["duration"].as_f64().unwrap_or(0.0) as f32,
-                                has_midi:hm,peaks:slint::ModelRc::new(slint::VecModel::from(peaks)),volume:1.0,pan:0.0,muted:false,solo:false,note_busy:false,note_pct:0,score_busy:false,score_pct:0});
+                                has_midi:hm,peaks:slint::ModelRc::new(slint::VecModel::from(peaks)),volume:1.0,pan:0.0,muted:false,solo:false,
+                                note_busy:nbusy,note_pct:npct,score_busy:sbusy,score_pct:spct});
                             nms.push(name);pths.push(pf);
                         }}
                         let cnt=nms.len();
@@ -491,10 +600,12 @@ fn main() {
 
     // ---- 播放 / 停止 / seek ----
     // 播放头独立于 sink：竖线常显、点击任意位置都能定位并重播。
-    { let mx=mixer.clone(); let ph=playhead.clone(); app.on_playpause(move || guard("playpause", || {
-        let ph=ph.clone();
+    { let mx=mixer.clone(); let ph=playhead.clone(); let sf_p= speed_factor.clone(); app.on_playpause(move || guard("playpause", || {
+        let ph=ph.clone(); let sf_p=sf_p.clone();
         if let Some(ref mut m)=*mx.borrow_mut(){
-            let at_end = { let h=*slock(&ph); h >= m.total_sec - 0.3 || m.total_sec <= 0.0 };
+            let f = *slock(&sf_p) as f64;
+            let out_total = if f > 0.0 { m.total_sec / f } else { m.total_sec };
+            let at_end = { let h=*slock(&ph); h >= out_total - 0.3 || m.total_sec <= 0.0 };
             let ended = m.sinks.iter().flatten().next().map(|s|s.empty()).unwrap_or(true);
             if at_end || ended {
                 // 播完（或已在末尾）→ 从头重播
@@ -509,12 +620,14 @@ fn main() {
         let ph=ph.clone(); *slock(&ph)=0.0;
         if let Some(ref mut m)=*mx.borrow_mut(){ rebuild_mixer(m, Duration::ZERO, false); m.playing=false; }
     })); }
-    { let u=ui.clone(); let mx=mixer.clone(); let ph=playhead.clone(); app.on_seek(move |frac| guard("seek", || {
-        let ph=ph.clone();
+    { let u=ui.clone(); let mx=mixer.clone(); let ph=playhead.clone(); let sf_s=speed_factor.clone(); app.on_seek(move |frac| guard("seek", || {
+        let ph=ph.clone(); let sf_s=sf_s.clone();
         if let Some(ref mut m)=*mx.borrow_mut(){if m.total_sec>0.0{
-            let sec=(frac as f64*m.total_sec).clamp(0.0,m.total_sec);
-            *slock(&ph)=sec;                       // 播放头立刻更新 → 竖线立刻到位
-            rebuild_mixer(m, Duration::from_secs_f64(sec), m.playing);  // 重建到该位置
+            let sec=(frac as f64*m.total_sec).clamp(0.0,m.total_sec);  // 源音频秒数
+            let f=*slock(&sf_s) as f64;
+            let out_sec = if f > 0.0 { sec / f } else { sec };          // rodio seek 收输出时间
+            *slock(&ph)=out_sec;                   // 播放头立刻更新 → 竖线立刻到位
+            rebuild_mixer(m, Duration::from_secs_f64(out_sec), m.playing);
         }}
         let _=&u;
     })); }
@@ -576,9 +689,30 @@ fn main() {
 
     // ---- 查看 MIDI 卷帘（mid 不存在时后端现场转录该轨）----
     { let od=outdir.clone();let names=names.clone();let u=ui.clone();let paths=paths.clone();
+      let tq2=trans_queue.clone(); let trun=trans_running.clone(); let tact=trans_active.clone(); let tdisp=trans_dispatch.clone();
       app.on_view(move |idx| {
         let od=od.clone();let names=names.clone();let u=u.clone();let paths=paths.clone();
+        let tq2=tq2.clone(); let trun=trun.clone(); let tact=tact.clone(); let tdisp=tdisp.clone();
         guard("view", move || {
+            // 只有 timer 的内部派发才真正启动后端；用户点击一律入队，串行等前面的做完
+            let dispatch = { let mut d=slock(&tdisp); let v=*d; *d=0; v };
+            if dispatch != 1 {
+                let mut q=slock(&tq2);
+                if *slock(&tact)==Some((idx,1)) || q.contains(&(idx,1)) {
+                    if let Some(x)=u.upgrade(){x.set_status("该音轨已在转录队列中".into());}
+                    return;
+                }
+                q.push((idx,1));
+                let ahead = q.len() - 1 + if *slock(&trun) {1} else {0};
+                drop(q);
+                if let Some(x)=u.upgrade(){
+                    let mut tr=x.get_tracks();
+                    if let Some(mut row)=tr.row_data(idx as usize){row.note_busy=true;row.note_pct=-1;tr.set_row_data(idx as usize,row);}
+                    x.set_status(format!("已加入转录队列（前面还有 {} 个，串行执行）",ahead).into());
+                }
+                return;
+            }
+            *slock(&trun)=true; *slock(&tact)=Some((idx,1));
             let dir=slock(&od).clone();let name=slock(&names).get(idx as usize).cloned().unwrap_or_default();
             let mid=format!("{}/{}.mid",dir,name);
             // audio 路径：优先 paths[idx]，若文件不存在则在 dir 下按 wav/flac/mp3 现场找（兜底）
@@ -593,20 +727,25 @@ fn main() {
                 let mut tr=u.get_tracks();
                 if let Some(mut row)=tr.row_data(idx as usize){row.note_busy=true;row.note_pct=0;tr.set_row_data(idx as usize,row);}
             }
-            let ub=u.clone();let nm=name.clone();let upb=u.clone();
+            let ub=u.clone();let nm=name.clone();let upb=u.clone();let nm_cb=name.clone();
+            let trun_done=trun.clone(); let tact_done=tact.clone();
             let idx_i = idx as usize;
             spawn_task(
                 move || {
-                    let cb=move |pct:i32,msg:String|{ let pu=upb.clone();
+                    let cb=move |pct:i32,msg:String|{ let pu=upb.clone(); let ncb=nm_cb.clone();
                         let _=slint::invoke_from_event_loop(move || if let Some(u)=pu.upgrade(){
                             let mut tr=u.get_tracks();
-                            if let Some(mut row)=tr.row_data(idx_i){row.note_pct=pct;tr.set_row_data(idx_i,row);}
+                            if let Some(i)=track_row_by_name(&tr,&ncb){
+                                if let Some(mut row)=tr.row_data(i){row.note_pct=pct;tr.set_row_data(i,row);}
+                            }
                             u.set_status(format!("音符：{} {}%",msg,pct).into());
                         });
                     };
                     call_backend("view_midi",serde_json::json!({"midi":mid,"audio":audio}),Some(cb))
                 },
                 move |r| {
+                    *slock(&trun_done)=false;   // 当前进程结束 → timer 会派发队列里的下一个
+                    *slock(&tact_done)=None;
                     let mut boxes=Vec::new();
                     if let Some(arr)=r.get("notes").and_then(|v|v.as_array()){
                         // 按实际出现的音高种类分行：每个不同 pitch 占一行，铺满卷帘高度。
@@ -637,7 +776,8 @@ fn main() {
                             u.set_status(format!("音符读取失败: {}", err).into());
                         }
                         let mut tr=u.get_tracks();
-                        if let Some(mut row)=tr.row_data(idx_i){row.note_busy=false;if ok&&cnt>0{row.has_midi=true;}tr.set_row_data(idx_i,row);}
+                        let ti=track_row_by_name(&tr,&nm).unwrap_or(idx_i);
+                        if let Some(mut row)=tr.row_data(ti){row.note_busy=false;row.note_pct=0;if ok&&cnt>0{row.has_midi=true;}tr.set_row_data(ti,row);}
                         u.set_midi_title(format!("MIDI: {} ({} 音符)",nm,cnt).into());
                         u.set_notes(slint::ModelRc::new(slint::VecModel::from(boxes)));u.invoke_set_view(1);}
                 },
@@ -666,6 +806,8 @@ fn main() {
         sctx: &Arc<Mutex<(usize, String, String)>>,
         sph: &Arc<Mutex<Vec<Vec<(f32, f32, f32, f32)>>>>,
         srbp: &Arc<Mutex<f64>>,
+        bb: &Arc<Mutex<f64>>, bm: &Arc<Mutex<bool>>,
+        trun: &Arc<Mutex<bool>>, tact: &Arc<Mutex<Option<(i32, i32)>>>,
     ) {
         let dir = slock(od).clone();
         let name = slock(names).get(idx).cloned().unwrap_or_default();
@@ -686,7 +828,8 @@ fn main() {
         *slock(sctx) = (idx, mid.clone(), audio.clone());
         let ui_done = u.clone(); let ui_prog = u.clone();
         let pg = spages.clone(); let bt = sbeat.clone(); let rt = sratios.clone(); let phs = sph.clone();
-        let rbp = srbp.clone();
+        let rbp = srbp.clone(); let bb2 = bb.clone(); let bm2 = bm.clone();
+        let trun_done = trun.clone(); let tact_done = tact.clone();
         let mid2 = mid.clone();
         let duet = u.upgrade().map(|x| x.get_score_duet()).unwrap_or(false);
         spawn_task(
@@ -705,7 +848,10 @@ fn main() {
                 let mode = if duet { "duet" } else { "fast" };
                 call_backend("full_score", serde_json::json!({"midi": mid, "audio": audio, "name": name, "mode": mode}), Some(cb))
             },
-            move |r| if let Some(app) = ui_done.upgrade() {
+            move |r| {
+                *slock(&trun_done)=false;   // 当前制谱进程结束 → timer 派发队列里下一个
+                *slock(&tact_done)=None;
+                if let Some(app) = ui_done.upgrade() {
                 let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
                     // 填充分页 SVG
@@ -748,12 +894,20 @@ fn main() {
                     app.set_score_full_mode(true);
                     app.set_score_zoom_pct(100.0);
                     app.set_score_follow_on(false);
-                    if let Some(bpm) = r.get("bpm").and_then(|v| v.as_f64()) {
-                        if bpm > 0.0 { app.set_bpm(format!("{:.0} BPM", bpm).into()); }
-                    }
-                    // 音频检测的真实记谱 bpm：红线按此换算，严格对齐实际播放速度
+                    // 音频检测的真实记谱 bpm：红线换算基准 + 全局速度默认显示值。
+                    // 谱面 tempo（如 154.86）只是记谱网格，不能当真实速度显示。
                     if let Some(rb) = r.get("real_bpm").and_then(|v| v.as_f64()) {
-                        if rb > 0.0 { *slock(&rbp) = rb; }
+                        if rb > 0.0 {
+                            *slock(&bb2) = rb;
+                            if !*slock(&bm2) {
+                                *slock(&rbp) = rb;
+                                app.set_bpm(format!("{:.1}", rb).into());
+                                app.set_bpm_value(rb as f32);
+                            } else {
+                                // 用户手动设过全局 BPM：谱面时间刻度保持用户值，不被重新制谱覆盖
+                                *slock(&rbp) = app.get_bpm().replace(" BPM", "").trim().parse::<f64>().unwrap_or(rb);
+                            }
+                        }
                     }
                     let mode_used = r.get("mode").and_then(|v| v.as_str()).unwrap_or("fast");
                     app.set_score_mode_label(if mode_used.starts_with("duet") { "完整·DuET(非商用)" } else { "快速·music21" }.into());
@@ -794,6 +948,7 @@ fn main() {
                     app.set_status(format!("谱面失败: {}", e).into());
                 }
                 app.invoke_set_view(2);
+                }
             },
         );
     }
@@ -801,12 +956,37 @@ fn main() {
     { let od=outdir.clone(); let names=names.clone(); let u=ui.clone(); let paths=paths.clone();
       let sp = score_pages.clone(); let sb = score_beats.clone(); let sr = score_ratios.clone(); let sc = score_ctx.clone();
       let sph = score_playheads.clone(); let srbp = score_real_bpm.clone();
+      let bbv = base_bpm.clone(); let bmv = bpm_manual.clone();
+      let tqv=trans_queue.clone(); let trunv=trans_running.clone();
+      let tactv=trans_active.clone(); let tdspv=trans_dispatch.clone();
       app.on_view_score(move |idx| {
         let u=u.clone(); let od=od.clone(); let names=names.clone(); let paths=paths.clone();
         let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone(); let sph=sph.clone(); let srbp=srbp.clone();
+        let bbv=bbv.clone(); let bmv=bmv.clone();
+        let tqv=tqv.clone(); let trunv=trunv.clone(); let tactv=tactv.clone(); let tdspv=tdspv.clone();
         guard("view_score", move || {
+            // 只有 timer 的内部派发才真正启动制谱；用户点击一律入队，与音符转录共用同一条串行队列
+            let dispatch = { let mut d=slock(&tdspv); let v=*d; *d=0; v };
+            if dispatch != 2 {
+                let mut q=slock(&tqv);
+                if *slock(&tactv)==Some((idx,2)) || q.contains(&(idx,2)) {
+                    if let Some(x)=u.upgrade(){x.set_status("该音轨已在制谱队列中".into());}
+                    return;
+                }
+                q.push((idx,2));
+                let ahead = q.len()-1 + if *slock(&trunv) {1} else {0};
+                drop(q);
+                if let Some(x)=u.upgrade(){
+                    let mut tr=x.get_tracks();
+                    if let Some(mut row)=tr.row_data(idx as usize){row.score_busy=true;row.score_pct=-1;tr.set_row_data(idx as usize,row);}
+                    x.set_status(format!("已加入制谱队列（前面还有 {} 个，串行执行）",ahead).into());
+                    x.set_view_mode(2);
+                }
+                return;
+            }
+            *slock(&trunv)=true; *slock(&tactv)=Some((idx,2));
             if let Some(app) = u.upgrade() {
-                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph, &srbp);
+                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph, &srbp, &bbv, &bmv, &trunv, &tactv);
                 app.set_view_mode(2);
             }
         });
@@ -833,17 +1013,22 @@ fn main() {
         u.set_score_follow_on(on);
         if on { u.set_score_view_start((u.get_score_play_beat()-u.get_score_span()*0.25).max(0.0)); }
     })); }
-    { let u=ui.clone(); app.on_score_seek(move |f| guard("ss", || if let Some(u)=u.upgrade(){
+    { let u=ui.clone(); let srb_seek=score_real_bpm.clone(); app.on_score_seek(move |f| guard("ss", || if let Some(u)=u.upgrade(){
         let new_beat=u.get_score_view_start() as f64 + f as f64 * u.get_score_span() as f64;
-        let bpm=u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
+        // 谱面拍 → 音频秒：与红线换算保持同一个全局 BPM
+        let bpm={ let b=*slock(&srb_seek); if b>0.0 {b} else { u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0) } };
         u.set_play_sec((new_beat*60.0/bpm).max(0.0) as f32);
     })); }
     // 出版级谱：翻页
     { let u=ui.clone(); let sp=score_pages.clone(); let sr=score_ratios.clone();
+      let mpa2 = manual_page_at.clone();
       app.on_score_page_turn(move |d| guard("spt", || if let Some(app)=u.upgrade(){
         let pages=slock(&sp).clone(); let ratios=slock(&sr).clone();
         let cur=app.get_score_page(); let next=cur+d;
-        if next>=1 && next<=pages.len() as i32 { show_score_page(&app,&pages,&ratios,next); }
+        if next>=1 && next<=pages.len() as i32 {
+            *slock(&mpa2)=Some(std::time::Instant::now());
+            show_score_page(&app,&pages,&ratios,next);
+        }
       })); }
     // 出版谱 / 简化谱 切换（不重新制谱，只切视图）
     { let u=ui.clone(); app.on_score_toggle_mode(move || guard("stm", || if let Some(app)=u.upgrade(){
@@ -853,12 +1038,14 @@ fn main() {
     { let u=ui.clone(); let od=outdir.clone(); let names=names.clone(); let paths=paths.clone();
       let sp=score_pages.clone(); let sb=score_beats.clone(); let sr=score_ratios.clone(); let sc=score_ctx.clone();
       let sph2=score_playheads.clone(); let srbp2=score_real_bpm.clone();
+      let bb2v=base_bpm.clone(); let bm2v=bpm_manual.clone();
       app.on_score_toggle_duet(move || guard("std", || if let Some(app)=u.upgrade(){
         let next=!app.get_score_duet();
         app.set_score_duet(next);
         let idx=slock(&sc).0;
         if next { app.set_status("切换完整制谱：DuET 较慢，模型为 CC BY-NC 非商用许可".into()); }
-        request_score(&u, idx, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph2, &srbp2);
+        // 走统一串行队列，避免与正在进行的转录/制谱并发
+        app.invoke_view_score(idx as i32);
       })); }
 
     // ---- 导出弹框：每轨四格式 + 合并轨四格式 ----
@@ -1119,17 +1306,56 @@ fn main() {
         }
       })); }
 
-    // ---- 拍号弹框 ----
+    // ---- 全局拍号 / 速度：默认来自解析出的真实值，修改后作用于全部音轨/音符/谱面 ----
     { let u=ui.clone(); app.on_open_timesig(move || guard("ots", || if let Some(u)=u.upgrade(){u.set_show_timesig(true);})); }
     { let u=ui.clone(); app.on_close_timesig(move || guard("cts", || if let Some(u)=u.upgrade(){u.set_show_timesig(false);})); }
-    { let u=ui.clone(); app.on_set_timesig(move |s| guard("sts", || if let Some(u)=u.upgrade(){
-        u.set_status(format!("拍号已设为 {}", s).into());
-        u.set_time_signature(s); u.set_show_timesig(false);
-    })); }
-    // ---- BPM 弹框 ----
-    { let u=ui.clone(); app.on_open_tempo(move || guard("otp", || if let Some(u)=u.upgrade(){
+    { let u=ui.clone(); let od=outdir.clone();
+      let sp=score_pages.clone(); let sb=score_beats.clone(); let sr=score_ratios.clone();
+      let sc=score_ctx.clone(); let sph=score_playheads.clone(); let srb=score_real_bpm.clone();
+      let nm2=names.clone(); let pb2=paths.clone();
+      let bb4=base_bpm.clone(); let bm4=bpm_manual.clone();
+      app.on_set_timesig(move |s| {
+        let u=u.clone(); let od=od.clone();
+        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone();
+        let sph=sph.clone(); let srb=srb.clone(); let nm2=nm2.clone(); let pb2=pb2.clone();
+        let bb4=bb4.clone(); let bm4=bm4.clone();
+        guard("sts", move || {
+            let dir = slock(&od).clone();
+            let sig = s.to_string();
+            let _ = std::fs::write(format!("{}/.tmp/global_timesig.txt", ROOT), sig.clone());
+            if let Some(x)=u.upgrade(){ x.set_time_signature(s); x.set_show_timesig(false); }
+            if dir.is_empty() {
+                if let Some(x)=u.upgrade(){ x.set_status(format!("拍号已设为 {}（提取后写入全部 MIDI）", sig).into()); }
+                return;
+            }
+            let sig_done = sig.clone();
+            let payload = serde_json::json!({"dir":dir,"timesig":sig});
+            let u_done=u.clone();
+            spawn_task(
+                move || call_backend("set_tempo", payload, None::<fn(i32,String)>),
+                move |r| if let Some(x)=u_done.upgrade(){
+                    if r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false) {
+                        x.set_status(format!("拍号 {} 已应用到全部 {} 个 MIDI/音符/谱面", sig_done,
+                            r.get("changed").and_then(|v|v.as_array()).map(|a|a.len()).unwrap_or(0)).into());
+                        // 已打开的谱面立即按新拍号重排
+                        if !slock(&sp).is_empty() {
+                            let idx = slock(&sc).0;
+                            x.invoke_view_score(idx as i32);   // 统一队列，串行重排谱面
+                        }
+                    } else {
+                        x.set_status(format!("拍号修改失败: {}", r.get("error").and_then(|v|v.as_str()).unwrap_or("?")).into());
+                    }
+                },
+            );
+        });
+      });
+    }
+    // ---- BPM 弹框：改 BPM = 改全局播放速度倍率（当前 BPM / 解析真实 BPM）----
+    { let u=ui.clone(); let bb_open=base_bpm.clone(); app.on_open_tempo(move || guard("otp", || if let Some(u)=u.upgrade(){
         let cur = u.get_bpm_value();
-        u.set_bpm_value(if cur > 0.0 { cur } else { 120.0 });
+        let base = *slock(&bb_open);
+        let v = if cur > 0.0 { cur } else if base > 0.0 { base as f32 } else { 120.0 };
+        u.set_bpm_value(v);
         u.set_show_tempo(true);
     })); }
     { let u=ui.clone(); app.on_close_tempo(move || guard("ctp", || if let Some(u)=u.upgrade(){u.set_show_tempo(false);})); }
@@ -1138,20 +1364,44 @@ fn main() {
         u.set_bpm_value(v);
     })); }
     { let u=ui.clone(); let od=outdir.clone();
+      let srb=score_real_bpm.clone(); let bb=base_bpm.clone(); let bm=bpm_manual.clone();
+      let sp=score_pages.clone(); let sb=score_beats.clone(); let sr=score_ratios.clone();
+      let sc=score_ctx.clone(); let sph=score_playheads.clone(); let srb2=score_real_bpm.clone();
+      let nm=names.clone(); let pb=paths.clone();
       app.on_bpm_apply(move |_apply_all| {
         let u=u.clone(); let od=od.clone();
+        let srb=srb.clone(); let bb=bb.clone(); let bm=bm.clone();
+        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone();
+        let sph=sph.clone(); let srb2=srb2.clone(); let nm=nm.clone(); let pb=pb.clone();
         guard("bpm_apply", || {
-            let bpm = u.upgrade().map(|x| x.get_bpm_value()).unwrap_or(120.0);
+            let bpm = u.upgrade().map(|x| x.get_bpm_value()).unwrap_or(120.0) as f64;
+            let base = *slock(&bb);
+            // BPM 是全局「拍速」：驱动谱面红线/音符/卷帘的时间刻度。
+            // 音频分轨始终按真实录制速度播放，绝不做 rodio 变速（会变调、声音发哑）。
+            *slock(&srb) = bpm;
+            *slock(&bm) = base > 0.0 && (bpm - base).abs() > 0.05;
+            let _ = std::fs::write(format!("{}/.tmp/global_bpm.txt", ROOT), format!("{:.4}\n", bpm));
             let dir = slock(&od).clone();
-            if let Some(x)=u.upgrade(){ x.set_show_tempo(false); x.set_bpm(format!("{:.1}", bpm).into()); }
-            if dir.is_empty() { if let Some(x)=u.upgrade(){x.set_status("未提取音轨，速度仅作显示".into());} return; }
-            let old = u.upgrade().map(|x| x.get_bpm()).unwrap_or_default().replace(" BPM","").trim().parse::<f64>().unwrap_or(bpm as f64);
-            let payload = serde_json::json!({"dir":dir,"bpm":bpm,"apply_all":_apply_all,"old_bpm":old});
+            if let Some(x)=u.upgrade(){
+                x.set_show_tempo(false);
+                x.set_bpm(format!("{:.1}", bpm).into());
+            }
+            if dir.is_empty() {
+                if let Some(x)=u.upgrade(){ x.set_status(format!("全局速度已设为 {:.1} BPM（提取后写入 MIDI）", bpm).into()); }
+                return;
+            }
+            // MIDI 音符 tick 不动、tempo 改到新值 → 所有分轨的 MIDI/谱面速度同步变化
+            let payload = serde_json::json!({"dir":dir,"bpm":bpm});
             spawn_task(
                 move || call_backend("set_tempo", payload, None::<fn(i32,String)>),
                 move |r| if let Some(x)=u.upgrade(){
                     if r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false) {
-                        x.set_status(format!("速度已设为 {:.1} BPM", bpm).into());
+                        x.set_status(format!("全局速度 {:.1} BPM 已应用到全部音符与谱面（音频不变调）", bpm).into());
+                        // 已打开的谱面按新 BPM 重排，谱面速度标记与顶栏保持一致
+                        if !slock(&sp).is_empty() {
+                            let idx = slock(&sc).0;
+                            x.invoke_view_score(idx as i32);   // 统一队列，串行重排谱面
+                        }
                     } else {
                         x.set_status(format!("速度修改失败: {}", r.get("error").and_then(|v|v.as_str()).unwrap_or("?")).into());
                     }
@@ -1160,6 +1410,9 @@ fn main() {
         });
       });
     }
+
+    // 空启动（未打开音频、无音轨）时不回填任何历史参数：拍号/速度/时间全部保持空态。
+    // 只有真正完成提取后，才由提取回调写入解析出的真实 BPM / 拍号 / 时长。
 
     app.run().unwrap();
 }

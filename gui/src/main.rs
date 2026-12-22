@@ -42,9 +42,14 @@ fn interp_playhead(anchors: &[(f32, f32, f32, f32)], beat: f32) -> Option<(f32, 
     if beat >= last.0 { return Some((last.1, last.2, last.3)); }
     for w in anchors.windows(2) {
         if beat >= w[0].0 && beat <= w[1].0 {
+            // 跨行（行的 y_top 不同）：直接跳到下一行行首，绝不在上一行回退。
+            // 上一行末尾音符到右边缘、下一行左边缘到首个音符这段保持在新行行首等待。
+            if (w[0].2 - w[1].2).abs() > 0.01 {
+                return Some((w[1].1, w[1].2, w[1].3));
+            }
+            // 同行内 x 正常从左到右插值；y/行高用左侧锚点（同一行一致）
             let span = w[1].0 - w[0].0;
             let t = if span > 0.0 { (beat - w[0].0) / span } else { 0.0 };
-            // x 在两音符间插值；y/行高取左侧锚点（同一行内一致；跨行时瞬间跳到新行）
             let x = w[0].1 + (w[1].1 - w[0].1) * t;
             return Some((x, w[0].2, w[0].3));
         }

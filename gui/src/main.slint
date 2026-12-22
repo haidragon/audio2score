@@ -514,6 +514,10 @@ export component App inherits Window {
     in-out property <float> score-playhead-x: -1;   // 播放红线横向比例 0..1；<0 隐藏
     in-out property <float> score-playhead-y: 0;    // 播放红线在当前页的纵向比例（当前行顶部）
     in-out property <float> score-playhead-h: 0.18; // 播放红线覆盖的当前行高度比例
+    in-out property <length> score-scroll-y: 0px;   // 谱面纵向滚动偏移（跟随红线所在行）
+    in-out property <length> score-view-h: 0px;     // ScrollView 可视区高度（由 callback 回填）
+    in-out property <length> score-content-h: 0px;  // 谱面内容总高度（由 callback 回填）
+    callback score-viewport(length, length);        // 报告 (可视高度, 内容总高度) 给 Rust
     in-out property <bool> score-full-mode: true;   // true=出版级SVG, false=简化手画
     in-out property <string> score-mode-label: "快速制谱";  // 制谱模式显示
     in-out property <bool> score-duet: false;       // 是否 DuET 完整制谱
@@ -675,6 +679,10 @@ export component App inherits Window {
                             // 100% 时按可视区宽度自适应填满；放大时按比例放大并可滚动
                             content-width: sv.width * root.score-zoom-pct / 100;
                             content-height: sv.width * root.score-zoom-pct / 100 * root.score-page-ratio;
+                            content-y: root.score-scroll-y;  // 播放跟随：Rust 算出滚动偏移
+                            // 尺寸变化（含窗口 resize）时报告给 Rust，用于自动滚动计算
+                            property <length> vp-track: sv.height + sv.content-height;
+                            changed vp-track => { root.score-viewport(sv.height, sv.content-height); }
                             Rectangle {
                                 width: sv.width * root.score-zoom-pct / 100;
                                 height: sv.width * root.score-zoom-pct / 100 * root.score-page-ratio;

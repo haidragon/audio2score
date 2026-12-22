@@ -608,10 +608,28 @@ def cmd_full_score(a):
         out({"ok": False, "error": r.get("error", "渲染失败")})
         return
 
+    # 谱面 tempo（记谱拍速）通常只有音乐真实速度的一半（记谱按八分网格双倍密度）。
+    # 红线必须用【音频检测的真实记谱速度】换算，才能与实际播放严格对齐。
+    real_bpm = None
+    try:
+        from align_midi_time import read_cached_bpm
+        real_bpm = read_cached_bpm()   # 转录时已检测并缓存（如 315.79）
+    except Exception:
+        pass
+    if not real_bpm and audio:
+        try:
+            from align_midi_time import detect_bpm
+            real_bpm = detect_bpm(audio)
+        except Exception:
+            pass
+    if not real_bpm:
+        real_bpm = (r.get("bpm") or 120.0) * 2.0  # 兜底：谱面 bpm 的双倍
+
     log("谱面完成", 100)
     out({"ok": True, "mode": mode_used,
          "pages": r["pages"], "page_beats": r["page_beats"],
          "total_beats": r["total_beats"], "bpm": r["bpm"],
+         "real_bpm": round(float(real_bpm), 2),
          "ratios": r.get("ratios", []), "playheads": r.get("playheads", []),
          "count": r["count"], "xml": str(xml), "name": name})
 

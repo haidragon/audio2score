@@ -67,6 +67,7 @@ fn show_score_page(app: &App, pages: &[String], ratios: &[f32], page: i32) {
             let ratio = ratios.get(idx).copied().unwrap_or(1.4);
             app.set_score_page_ratio(ratio);
             app.set_score_page(page);
+            app.set_score_scroll_y(0.0);  // 换页回到顶部；播放时红线会立即把当前行滚入视野
             app.set_status(format!("谱面第 {}/{} 页", page, pages.len()).into());
         }
         Err(e) => logline(format!("[show_page] load {:?} failed: {}", pages[idx], e)),
@@ -210,6 +211,8 @@ fn main() {
     let score_ratios: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     // 播放红线锚点：每页 [[beat, x, y_top, y_h], ...]，由 full_score 返回，插值定位红线到当前行
     let score_playheads: Arc<Mutex<Vec<Vec<(f32, f32, f32, f32)>>>> = Arc::new(Mutex::new(Vec::new()));
+    // 音频检测的真实记谱 bpm（红线按此把播放秒数换算成谱面拍，严格对齐实际速度）
+    let score_real_bpm: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
     let score_ctx: Arc<Mutex<(usize, String, String)>> = Arc::new(Mutex::new((0, String::new(), String::new()))); // (idx, midi, audio)
 
     // ---- 定时器：刷新播放进度；处理待播 MIDI ----
@@ -219,7 +222,7 @@ fn main() {
         let ns = note_start.clone();
         let scs = score_start.clone();
         let spages = score_pages.clone(); let sbeat = score_beats.clone(); let sratios = score_ratios.clone();
-        let sph = score_playheads.clone();
+        let sph = score_playheads.clone(); let srbp = score_real_bpm.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
             let u = match u.upgrade() { Some(u) => u, None => return };
@@ -306,17 +309,12 @@ fn main() {
                         u.set_roll_start(new_start as f32);
                     }
                 }
-                // 五线谱：按播放进度比例对齐谱面拍。
-                // 转录 MIDI 的 bpm 常与音频实际速度不符（本例谱面 47 拍按 154bpm 需 18s，音频仅 10s），
-                // 用 bpm 硬换算会让红线永远落后于音乐；改用 pos/total 进度 * 谱面总拍，
-                // 保证音频播完时红线正好走到谱末，全程与播放对齐。
-                let total_beats = { let sb = slock(&sbeat); sb.last().map(|r| r.1 as f64).unwrap_or(0.0) };
-                let beat = if total > 0.0 && total_beats > 0.0 {
-                    (pos / total).clamp(0.0, 1.0) * total_beats
-                } else {
-                    let bpm = u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
-                    pos * bpm / 60.0
-                };
+                // 五线谱：严格按音频检测的真实记谱速度换算拍数。
+                // 谱面 tempo（如 154.86）通常只有音乐真实速度的一半（记谱按八分网格双倍密度），
+                // 用它会让红线只走一半；真实 bpm（如 315.79，来自 detect_bpm 缓存）才与实际播放严格对齐。
+                let real_bpm = { let b = *slock(&srbp); if b > 0.0 { b } else {
+                    u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0) * 2.0 } };
+                let beat = pos * real_bpm / 60.0;
                 u.set_score_play_beat(beat as f32);
                 // 出版级谱：播放红线定位（按当前页锚点插值，与跟随开关无关；播放全程都显示）
                 if u.get_score_full_mode() {
@@ -330,6 +328,24 @@ fn main() {
                             u.set_score_playhead_x(x);
                             u.set_score_playhead_y(y);
                             u.set_score_playhead_h(h);
+                            // 自动滚动：让红线所在行始终在可视区内（行中心接近可视区中线）。
+                            // content-y 为负表示内容上移；scroll = -(行中心px - view_h/2)，clamp 到 [view_h-content_h, 0]。
+                            let ch = u.get_score_content_h() as f64;
+                            let vh = u.get_score_view_h() as f64;
+                            if ch > vh && vh > 0.0 {
+                                let row_center = (y as f64 + h as f64 * 0.5) * ch;
+                                let view_top = -(u.get_score_scroll_y() as f64);
+                                // 行超出可视区（上边被挡或下边被挡）才滚动
+                                let row_top = y as f64 * ch;
+                                let row_bot = (y as f64 + h as f64) * ch;
+                                if row_top < view_top + vh * 0.12 || row_bot > view_top + vh * 0.88 {
+                                    let mut scroll = -(row_center - vh * 0.5);
+                                    let min_s = vh - ch;  // 最负（滚到底）
+                                    if scroll > 0.0 { scroll = 0.0; }
+                                    if scroll < min_s { scroll = min_s; }
+                                    u.set_score_scroll_y(scroll as f32);
+                                }
+                            }
                         }
                         None => u.set_score_playhead_x(-1.0),
                     }
@@ -649,6 +665,7 @@ fn main() {
         sbeat: &Arc<Mutex<Vec<(f32, f32)>>>, sratios: &Arc<Mutex<Vec<f32>>>,
         sctx: &Arc<Mutex<(usize, String, String)>>,
         sph: &Arc<Mutex<Vec<Vec<(f32, f32, f32, f32)>>>>,
+        srbp: &Arc<Mutex<f64>>,
     ) {
         let dir = slock(od).clone();
         let name = slock(names).get(idx).cloned().unwrap_or_default();
@@ -669,6 +686,7 @@ fn main() {
         *slock(sctx) = (idx, mid.clone(), audio.clone());
         let ui_done = u.clone(); let ui_prog = u.clone();
         let pg = spages.clone(); let bt = sbeat.clone(); let rt = sratios.clone(); let phs = sph.clone();
+        let rbp = srbp.clone();
         let mid2 = mid.clone();
         let duet = u.upgrade().map(|x| x.get_score_duet()).unwrap_or(false);
         spawn_task(
@@ -733,6 +751,10 @@ fn main() {
                     if let Some(bpm) = r.get("bpm").and_then(|v| v.as_f64()) {
                         if bpm > 0.0 { app.set_bpm(format!("{:.0} BPM", bpm).into()); }
                     }
+                    // 音频检测的真实记谱 bpm：红线按此换算，严格对齐实际播放速度
+                    if let Some(rb) = r.get("real_bpm").and_then(|v| v.as_f64()) {
+                        if rb > 0.0 { *slock(&rbp) = rb; }
+                    }
                     let mode_used = r.get("mode").and_then(|v| v.as_str()).unwrap_or("fast");
                     app.set_score_mode_label(if mode_used.starts_with("duet") { "完整·DuET(非商用)" } else { "快速·music21" }.into());
                     if n > 0 { show_score_page(&app, &pages, &slock(&rt).clone(), 1); }
@@ -778,18 +800,25 @@ fn main() {
 
     { let od=outdir.clone(); let names=names.clone(); let u=ui.clone(); let paths=paths.clone();
       let sp = score_pages.clone(); let sb = score_beats.clone(); let sr = score_ratios.clone(); let sc = score_ctx.clone();
-      let sph = score_playheads.clone();
+      let sph = score_playheads.clone(); let srbp = score_real_bpm.clone();
       app.on_view_score(move |idx| {
         let u=u.clone(); let od=od.clone(); let names=names.clone(); let paths=paths.clone();
-        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone(); let sph=sph.clone();
+        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone(); let sph=sph.clone(); let srbp=srbp.clone();
         guard("view_score", move || {
             if let Some(app) = u.upgrade() {
-                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph);
+                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph, &srbp);
                 app.set_view_mode(2);
             }
         });
       });
     }
+    // Slint 报告 ScrollView 可视高度/内容高度 → 存回 UI 属性供 timer 自动滚动计算
+    { let u=ui.clone(); app.on_score_viewport(move |vh, ch| {
+        if let Some(app)=u.upgrade() {
+            app.set_score_view_h(vh);
+            app.set_score_content_h(ch);
+        }
+    }); }
     { let u=ui.clone(); app.on_score_zoom(move |d| guard("sz", || if let Some(u)=u.upgrade(){
         if u.get_score_full_mode() {
             // 出版级 SVG：缩放百分比 50/75/100/150/200
@@ -823,13 +852,13 @@ fn main() {
     // 制谱模式切换：快速(music21) / 完整(DuET)，重新生成当前轨谱面
     { let u=ui.clone(); let od=outdir.clone(); let names=names.clone(); let paths=paths.clone();
       let sp=score_pages.clone(); let sb=score_beats.clone(); let sr=score_ratios.clone(); let sc=score_ctx.clone();
-      let sph2=score_playheads.clone();
+      let sph2=score_playheads.clone(); let srbp2=score_real_bpm.clone();
       app.on_score_toggle_duet(move || guard("std", || if let Some(app)=u.upgrade(){
         let next=!app.get_score_duet();
         app.set_score_duet(next);
         let idx=slock(&sc).0;
         if next { app.set_status("切换完整制谱：DuET 较慢，模型为 CC BY-NC 非商用许可".into()); }
-        request_score(&u, idx, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph2);
+        request_score(&u, idx, &od, &names, &paths, &sp, &sb, &sr, &sc, &sph2, &srbp2);
       })); }
 
     // ---- 导出弹框：每轨四格式 + 合并轨四格式 ----

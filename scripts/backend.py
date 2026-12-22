@@ -801,6 +801,13 @@ def _midi_to_xml(src, dst):
         cfg.mkdir(parents=True, exist_ok=True)
         os.environ["HOME"] = str(cfg)
         score = converter.parse(str(src))
+        try:
+            # 单轨转录常被 music21 自动拆成多 voice（<backup> 多层声部叠加），
+            # 导出前展平成单旋律线；展平失败不阻塞导出，只记日志。
+            from midi2xml import monoize_score
+            monoize_score(score)
+        except Exception as e:
+            log(f"voice 展平跳过 {src.name}: {e}", 95)
         score.write("musicxml", fp=str(dst))
         return dst.exists()
     except Exception as e:

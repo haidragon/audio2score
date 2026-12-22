@@ -62,11 +62,11 @@ def resolve(path):
 
 
 def cmd_probe(a):
-    import soundfile as sf
+    from audio_io import probe_audio
     p = resolve(a["audio"])
-    info = sf.info(str(p))
-    out({"ok": True, "audio": str(p), "duration": round(info.frames / info.samplerate, 2),
-         "samplerate": info.samplerate, "channels": info.channels})
+    sr, channels, frames = probe_audio(str(p))
+    out({"ok": True, "audio": str(p), "duration": round(frames / sr, 2),
+         "samplerate": sr, "channels": channels})
 
 
 def cmd_detect_bpm(a):
@@ -523,6 +523,99 @@ def cmd_score_notes(a):
          "duration": round(max((n["start"]+n["dur"] for n in notes), default=0), 2)})
 
 
+def cmd_full_score(a):
+    """出版级五线谱：mid -> MusicXML -> verovio SVG（逐页），返回 SVG 文件路径与每页拍范围。
+
+    mode:
+      - fast (默认)：music21 从已有 .mid 转 MusicXML，零大模型。
+      - duet：DuET 可读制谱（调号/分手/连音线），较慢且 CC BY-NC 非商用许可。
+        duet 会调用 transcribe_duet.sh 流水线，需原始音频；同样走全局文件锁串行。
+    缺 .mid 时现场转录（复用 .tmp/transcribe.lock 文件锁）。
+    进度 log(pct)：转录 0-40 / 制谱 40-65 / 渲染 65-95 / 完成 100。
+    """
+    import fcntl as _f
+    import time as _time
+
+    mode = a.get("mode", "fast")
+    mid = resolve(a["midi"])
+    audio = resolve(a.get("audio", "")) if a.get("audio") else None
+    name = a.get("name") or mid.stem or "score"
+    # 每首曲的渲染缓存：.tmp/score_cache/<name>/
+    cache = ROOT / ".tmp" / "score_cache" / name
+    cache.mkdir(parents=True, exist_ok=True)
+
+    # ---- 1) 确保 .mid 存在（缺则现场转录，走全局锁串行）----
+    if not mid.exists():
+        if not audio or not audio.exists():
+            out({"ok": False, "need_midi": True, "error": "缺少 MIDI 且无对应音轨音频"})
+            return
+        log("乐谱：等待转录队列…", 5)
+        lk = ROOT / ".tmp" / "transcribe.lock"
+        lk.parent.mkdir(parents=True, exist_ok=True)
+        with open(lk, "w") as lf:
+            _f.flock(lf, _f.LOCK_EX)
+            try:
+                if not mid.exists():
+                    log("乐谱：加载模型转录…", 20)
+                    import soundfile as sf
+                    from separate import transcribe_to_midi, load_audio
+                    wav = load_audio(str(audio), 48000)
+                    mid.parent.mkdir(parents=True, exist_ok=True)
+                    transcribe_to_midi(wav, mid, 48000)
+            except Exception as e:
+                out({"ok": False, "error": f"转录失败: {e}"})
+                return
+            finally:
+                _f.flock(lf, _f.LOCK_UN)
+        log("乐谱：转录完成", 40)
+    else:
+        log("乐谱：已有 MIDI", 10)
+
+    # ---- 2) 制谱：mid -> MusicXML ----
+    xml = cache / "score.musicxml"
+    if mode == "duet":
+        # DuET 可读制谱（CC BY-NC：非商用许可，GUI 已标注）
+        log("DuET 可读制谱（较慢）…", 45)
+        try:
+            from duet_engrave import engrave_midi
+            ok, err = engrave_midi(mid, xml, log=log)
+        except Exception as e:
+            ok, err = False, str(e)
+        if not ok:
+            log(f"DuET 制谱失败，回退 music21: {err}", 55)
+            mode_used = "fast-fallback"
+            ok = _midi_to_xml(mid, xml)
+        else:
+            mode_used = "duet"
+    else:
+        log("music21 快速制谱…", 55)
+        ok = _midi_to_xml(mid, xml)
+        mode_used = "fast"
+    if not ok or not xml.exists():
+        out({"ok": False, "error": "MusicXML 生成失败"})
+        return
+
+    # ---- 3) verovio 渲染分页 SVG ----
+    log("verovio 渲染谱面…", 70)
+    try:
+        from render_score import render_score as _render
+        # verovio 渲染很快，每次重渲染避免缓存不一致
+        r = _render(str(xml), str(cache))
+    except Exception as e:
+        out({"ok": False, "error": f"渲染失败: {e}"})
+        return
+    if not r.get("ok"):
+        out({"ok": False, "error": r.get("error", "渲染失败")})
+        return
+
+    log("谱面完成", 100)
+    out({"ok": True, "mode": mode_used,
+         "pages": r["pages"], "page_beats": r["page_beats"],
+         "total_beats": r["total_beats"], "bpm": r["bpm"],
+         "ratios": r.get("ratios", []),
+         "count": r["count"], "xml": str(xml), "name": name})
+
+
 def cmd_render_midi(a):
     """把 MIDI 用简易合成（衰减正弦+泛音，模拟钢琴）渲染成 wav 供试听。零外部依赖。"""
     import mido
@@ -836,6 +929,7 @@ def main():
         "waveform": cmd_waveform, "waveforms": cmd_waveforms, "midi_notes": cmd_midi_notes,
         "render_midi": cmd_render_midi, "export": cmd_export, "set_tempo": cmd_set_tempo,
         "view_midi": cmd_view_midi, "score_notes": cmd_score_notes,
+        "full_score": cmd_full_score,
     }
     fn = handlers.get(cmd)
     if not fn:

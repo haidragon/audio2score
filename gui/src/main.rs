@@ -33,6 +33,22 @@ fn guard<F: FnOnce()>(tag: &'static str, f: F) {
 }
 fn slock<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
+// 把某页 SVG 载入 UI 的 score-img（Slint 已启用 svg feature，可直接 load_from_path）
+fn show_score_page(app: &App, pages: &[String], ratios: &[f32], page: i32) {
+    let idx = (page - 1) as usize;
+    if pages.is_empty() || idx >= pages.len() { return; }
+    match slint::Image::load_from_path(std::path::Path::new(&pages[idx])) {
+        Ok(img) => {
+            app.set_score_img(img);
+            let ratio = ratios.get(idx).copied().unwrap_or(1.4);
+            app.set_score_page_ratio(ratio);
+            app.set_score_page(page);
+            app.set_status(format!("谱面第 {}/{} 页", page, pages.len()).into());
+        }
+        Err(e) => logline(format!("[show_page] load {:?} failed: {}", pages[idx], e)),
+    }
+}
+
 fn spawn_task<F, T, D>(work: F, done: D)
 where F: FnOnce() -> T + Send + 'static, T: Send + 'static, D: FnOnce(T) + Send + 'static {
     std::thread::spawn(move || { let r = work(); let _ = slint::invoke_from_event_loop(move || guard("task_done", move || done(r))); });
@@ -162,12 +178,18 @@ fn main() {
     // 五线谱音符 model
     let score_model = Rc::new(slint::VecModel::<ScoreNote>::default());
     app.set_score_notes(slint::ModelRc::from(score_model.clone()));
+    // 出版级五线谱：分页 SVG 路径 / 每页拍范围 / 高宽比 / 当前音轨上下文
+    let score_pages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let score_beats: Arc<Mutex<Vec<(f32, f32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let score_ratios: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let score_ctx: Arc<Mutex<(usize, String, String)>> = Arc::new(Mutex::new((0, String::new(), String::new()))); // (idx, midi, audio)
 
     // ---- 定时器：刷新播放进度；处理待播 MIDI ----
     {
         let u = ui.clone(); let mx = mixer.clone(); let pend = pending_midi.clone(); let pmix = pending_mix.clone();
         let ph = playhead.clone();
         let ns = note_start.clone();
+        let spages = score_pages.clone(); let sbeat = score_beats.clone(); let sratios = score_ratios.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
             let u = match u.upgrade() { Some(u) => u, None => return };
@@ -250,6 +272,20 @@ fn main() {
                     let scur = u.get_score_view_start() as f64;
                     if beat > scur + ss * 0.8 || beat < scur {
                         u.set_score_view_start((beat - ss * 0.2).max(0.0) as f32);
+                    }
+                    // 出版级谱：播放拍超过当前页末拍则自动翻页
+                    if u.get_score_full_mode() {
+                        let beats = slock(&sbeat);
+                        let cur = u.get_score_page() as usize;
+                        if cur > 0 && cur <= beats.len() {
+                            let page_end = beats[cur - 1].1 as f64;
+                            if beat > page_end && cur < beats.len() {
+                                drop(beats);
+                                let pages = slock(&spages).clone();
+                                let ratios = slock(&sratios).clone();
+                                show_score_page(&u, &pages, &ratios, (cur + 1) as i32);
+                            }
+                        }
                     }
                 }
             }
@@ -536,74 +572,134 @@ fn main() {
         if on { u.set_roll_start((u.get_play_sec()-u.get_roll_span()*0.25).max(0.0)); }
     })); }
 
-    // ---- 五线谱：点「乐谱」按 idx 取五线谱数据（mid 缺则现场转录，已被全局锁串行化）----
-    { let od=outdir.clone();let names=names.clone();let u=ui.clone();let paths=paths.clone();
-      app.on_view_score(move |idx| {
-        let od=od.clone();let names=names.clone();let u=u.clone();let paths=paths.clone();
-        guard("view_score", move || {
-            let dir=slock(&od).clone();let name=slock(&names).get(idx as usize).cloned().unwrap_or_default();
-            let mid=format!("{}/{}.mid",dir,name);
-            let mut audio=slock(&paths).get(idx as usize).cloned().unwrap_or_default();
-            if !PathBuf::from(&audio).exists() {
-                audio=String::new();
-                for ext in ["wav","flac","mp3"] { let p=format!("{}/{}.{}",dir,name,ext); if PathBuf::from(&p).exists(){audio=p;break;} }
-            }
-            if let Some(u)=u.upgrade(){
-                u.set_status("乐谱：读取/转录中…".into());
-                u.set_score_title(format!("五线谱: {}",name).into());
-                u.set_note_busy(true); u.set_note_progress(0.0);
-            }
-            let ui_done=u.clone();let idx_u=idx as usize;let nm=name.clone();
-            let ui_prog=u.clone();
-            spawn_task(
-                move || {
-                    let up=ui_prog.clone();
-                    let cb=move |pct:i32,msg:String|{let u=up.clone();
-                        let _=slint::invoke_from_event_loop(move || if let Some(u)=u.upgrade(){
-                            u.set_note_progress(pct as f32/100.0);
-                            u.set_status(format!("乐谱：{} {}%",msg,pct).into());
-                        });
-                    };
-                    call_backend("score_notes",serde_json::json!({"midi":mid,"audio":audio}),Some(cb))
-                },
-                move |r| if let Some(u)=ui_done.upgrade(){
-                    let ok=r.get("ok").and_then(|v|v.as_bool()).unwrap_or(false);
-                    let mut list=Vec::new();
-                    if let Some(arr)=r.get("notes").and_then(|v|v.as_array()){
-                        for x in arr {
-                            list.push(ScoreNote{
-                                step:x["step"].as_str().unwrap_or("C").into(),
-                                oct:x["oct"].as_i64().unwrap_or(4) as i32,
-                                alter:x["alter"].as_i64().unwrap_or(0) as i32,
-                                diatonic:x["diatonic"].as_i64().unwrap_or(0) as i32,
-                                beat:x["beat"].as_f64().unwrap_or(0.0) as f32,
-                                start:x["start"].as_f64().unwrap_or(0.0) as f32,
-                                dur:x["dur"].as_f64().unwrap_or(0.0) as f32,
-                                beats:x["beats"].as_f64().unwrap_or(0.0) as f32,
-                            });
+    // ---- 五线谱：点「乐谱」按 idx 生成出版级谱面（mid 缺则现场转录，全局锁串行）----
+    // 造谱函数：idx -> 后端 full_score -> SVG 分页 + 简化音符，两者都填充
+    fn request_score(
+        u: &slint::Weak<App>, idx: usize, od: &Arc<Mutex<String>>, names: &Arc<Mutex<Vec<String>>>,
+        paths: &Arc<Mutex<Vec<String>>>, spages: &Arc<Mutex<Vec<String>>>,
+        sbeat: &Arc<Mutex<Vec<(f32, f32)>>>, sratios: &Arc<Mutex<Vec<f32>>>,
+        sctx: &Arc<Mutex<(usize, String, String)>>,
+    ) {
+        let dir = slock(od).clone();
+        let name = slock(names).get(idx).cloned().unwrap_or_default();
+        let mid = format!("{}/{}.mid", dir, name);
+        let mut audio = slock(paths).get(idx).cloned().unwrap_or_default();
+        if !PathBuf::from(&audio).exists() {
+            audio = String::new();
+            for ext in ["wav", "flac", "mp3"] { let p = format!("{}/{}.{}", dir, name, ext); if PathBuf::from(&p).exists() { audio = p; break; } }
+        }
+        if let Some(app) = u.upgrade() {
+            app.set_status("谱面：读取/转录中…".into());
+            app.set_score_title(format!("五线谱: {}", name).into());
+            app.set_note_busy(true); app.set_note_progress(0.0);
+        }
+        *slock(sctx) = (idx, mid.clone(), audio.clone());
+        let ui_done = u.clone(); let ui_prog = u.clone();
+        let pg = spages.clone(); let bt = sbeat.clone(); let rt = sratios.clone();
+        let mid2 = mid.clone();
+        let duet = u.upgrade().map(|x| x.get_score_duet()).unwrap_or(false);
+        spawn_task(
+            move || {
+                let up = ui_prog.clone();
+                let cb = move |pct: i32, msg: String| {
+                    let u = up.clone();
+                    let _ = slint::invoke_from_event_loop(move || if let Some(u) = u.upgrade() {
+                        u.set_note_progress(pct as f32 / 100.0);
+                        u.set_status(format!("谱面：{} {}%", msg, pct).into());
+                    });
+                };
+                let mode = if duet { "duet" } else { "fast" };
+                call_backend("full_score", serde_json::json!({"midi": mid, "audio": audio, "name": name, "mode": mode}), Some(cb))
+            },
+            move |r| if let Some(app) = ui_done.upgrade() {
+                let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ok {
+                    // 填充分页 SVG
+                    let mut pages = Vec::new(); let mut beats = Vec::new(); let mut ratios = Vec::new();
+                    if let Some(arr) = r.get("pages").and_then(|v| v.as_array()) {
+                        for p in arr { if let Some(s) = p.as_str() { pages.push(s.to_string()); } }
+                    }
+                    if let Some(arr) = r.get("page_beats").and_then(|v| v.as_array()) {
+                        for b in arr {
+                            let a = b.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let z = b.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            beats.push((a, z));
                         }
                     }
-                    let cnt=list.len();
-                    u.set_score_notes(slint::ModelRc::new(slint::VecModel::from(list)));
-                    u.set_note_busy(false);
-                    let mut tr=u.get_tracks();
-                    if let Some(mut row)=tr.row_data(idx_u){if ok&&cnt>0{row.has_midi=true;}tr.set_row_data(idx_u,row);}
-                    if ok && cnt>0 {
-                        u.set_score_view_start(0.0);
-                        u.set_status(format!("乐谱就绪：{} 音符",cnt).into());
-                    } else {
-                        let e=r.get("error").and_then(|v|v.as_str()).unwrap_or("读取失败");
-                        u.set_status(format!("乐谱失败: {}",e).into());
+                    if let Some(arr) = r.get("ratios").and_then(|v| v.as_array()) {
+                        for x in arr { ratios.push(x.as_f64().unwrap_or(1.4) as f32); }
                     }
-                    u.invoke_set_view(2);
+                    let n = pages.len() as i32;
+                    *slock(&pg) = pages.clone(); *slock(&bt) = beats; *slock(&rt) = ratios;
+                    app.set_score_pages(n);
+                    app.set_score_full_mode(true);
+                    app.set_score_zoom_pct(100.0);
+                    app.set_score_follow_on(false);
+                    if let Some(bpm) = r.get("bpm").and_then(|v| v.as_f64()) {
+                        if bpm > 0.0 { app.set_bpm(format!("{:.0} BPM", bpm).into()); }
+                    }
+                    let mode_used = r.get("mode").and_then(|v| v.as_str()).unwrap_or("fast");
+                    app.set_score_mode_label(if mode_used.starts_with("duet") { "完整·DuET(非商用)" } else { "快速·music21" }.into());
+                    if n > 0 { show_score_page(&app, &pages, &slock(&rt).clone(), 1); }
+                    // 简化视图的音符数据也取一份（供「简化谱」切换）；mid 已生成，score_notes 很快
+                    let u2 = ui_done.clone();
+                    spawn_task(
+                        move || call_backend("score_notes", serde_json::json!({"midi": mid2}), None::<fn(i32, String)>),
+                        move |r2| if let Some(app) = u2.upgrade() {
+                            let mut list = Vec::new();
+                            if let Some(arr) = r2.get("notes").and_then(|v| v.as_array()) {
+                                for x in arr {
+                                    list.push(ScoreNote{
+                                        step: x["step"].as_str().unwrap_or("C").into(),
+                                        oct: x["oct"].as_i64().unwrap_or(4) as i32,
+                                        alter: x["alter"].as_i64().unwrap_or(0) as i32,
+                                        diatonic: x["diatonic"].as_i64().unwrap_or(0) as i32,
+                                        beat: x["beat"].as_f64().unwrap_or(0.0) as f32,
+                                        start: x["start"].as_f64().unwrap_or(0.0) as f32,
+                                        dur: x["dur"].as_f64().unwrap_or(0.0) as f32,
+                                        beats: x["beats"].as_f64().unwrap_or(0.0) as f32,
+                                    });
+                                }
+                            }
+                            app.set_score_notes(slint::ModelRc::new(slint::VecModel::from(list)));
+                        },
+                    );
                 }
-            );
+                app.set_note_busy(false);
+                let mut tr = app.get_tracks();
+                if let Some(mut row) = tr.row_data(idx) { if ok { row.has_midi = true; } tr.set_row_data(idx, row); }
+                if !ok {
+                    let e = r.get("error").and_then(|v| v.as_str()).unwrap_or("生成失败");
+                    app.set_status(format!("谱面失败: {}", e).into());
+                }
+                app.invoke_set_view(2);
+            },
+        );
+    }
+
+    { let od=outdir.clone(); let names=names.clone(); let u=ui.clone(); let paths=paths.clone();
+      let sp = score_pages.clone(); let sb = score_beats.clone(); let sr = score_ratios.clone(); let sc = score_ctx.clone();
+      app.on_view_score(move |idx| {
+        let u=u.clone(); let od=od.clone(); let names=names.clone(); let paths=paths.clone();
+        let sp=sp.clone(); let sb=sb.clone(); let sr=sr.clone(); let sc=sc.clone();
+        guard("view_score", move || {
+            if let Some(app) = u.upgrade() {
+                request_score(&u, idx as usize, &od, &names, &paths, &sp, &sb, &sr, &sc);
+                app.set_view_mode(2);
+            }
         });
       });
     }
     { let u=ui.clone(); app.on_score_zoom(move |d| guard("sz", || if let Some(u)=u.upgrade(){
-        let ls=[8.0f32,16.0,32.0,64.0,128.0];let cur=u.get_score_span();
-        let mut i=ls.iter().position(|x|*x>=cur-0.5).unwrap_or(2);i=(i as i32+d).clamp(0,4) as usize;u.set_score_span(ls[i]);})); }
+        if u.get_score_full_mode() {
+            // 出版级 SVG：缩放百分比 50/75/100/150/200
+            let ls=[50.0f32,75.0,100.0,150.0,200.0];let cur=u.get_score_zoom_pct();
+            let mut i=ls.iter().position(|x|*x>=cur-1.0).unwrap_or(2);i=(i as i32+d).clamp(0,4) as usize;u.set_score_zoom_pct(ls[i]);
+        } else {
+            let ls=[8.0f32,16.0,32.0,64.0,128.0];let cur=u.get_score_span();
+            let mut i=ls.iter().position(|x|*x>=cur-0.5).unwrap_or(2);i=(i as i32+d).clamp(0,4) as usize;u.set_score_span(ls[i]);
+        }
+    })); }
     { let u=ui.clone(); app.on_score_follow(move |on| guard("sf", || if let Some(u)=u.upgrade(){
         u.set_score_follow_on(on);
         if on { u.set_score_view_start((u.get_score_play_beat()-u.get_score_span()*0.25).max(0.0)); }
@@ -613,6 +709,27 @@ fn main() {
         let bpm=u.get_bpm().replace(" BPM","").trim().parse::<f64>().unwrap_or(120.0);
         u.set_play_sec((new_beat*60.0/bpm).max(0.0) as f32);
     })); }
+    // 出版级谱：翻页
+    { let u=ui.clone(); let sp=score_pages.clone(); let sr=score_ratios.clone();
+      app.on_score_page_turn(move |d| guard("spt", || if let Some(app)=u.upgrade(){
+        let pages=slock(&sp).clone(); let ratios=slock(&sr).clone();
+        let cur=app.get_score_page(); let next=cur+d;
+        if next>=1 && next<=pages.len() as i32 { show_score_page(&app,&pages,&ratios,next); }
+      })); }
+    // 出版谱 / 简化谱 切换（不重新制谱，只切视图）
+    { let u=ui.clone(); app.on_score_toggle_mode(move || guard("stm", || if let Some(app)=u.upgrade(){
+        app.set_score_full_mode(!app.get_score_full_mode());
+    })); }
+    // 制谱模式切换：快速(music21) / 完整(DuET)，重新生成当前轨谱面
+    { let u=ui.clone(); let od=outdir.clone(); let names=names.clone(); let paths=paths.clone();
+      let sp=score_pages.clone(); let sb=score_beats.clone(); let sr=score_ratios.clone(); let sc=score_ctx.clone();
+      app.on_score_toggle_duet(move || guard("std", || if let Some(app)=u.upgrade(){
+        let next=!app.get_score_duet();
+        app.set_score_duet(next);
+        let idx=slock(&sc).0;
+        if next { app.set_status("切换完整制谱：DuET 较慢，模型为 CC BY-NC 非商用许可".into()); }
+        request_score(&u, idx, &od, &names, &paths, &sp, &sb, &sr, &sc);
+      })); }
 
     // ---- 导出弹框：每轨四格式 + 合并轨四格式 ----
     { let u=ui.clone(); let er=export_rows.clone();

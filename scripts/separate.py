@@ -53,8 +53,10 @@ def parse_segment(cfg: dict):
 
 
 def load_audio(path: str, samplerate: int) -> np.ndarray:
-    """读取音频 -> [C, T] float32 numpy，必要时重采样。单声道转立体声。"""
-    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    """读取音频 -> [C, T] float32 numpy，必要时重采样。单声道转立体声。
+    支持 M4A/AAC（macOS 自带 afconvert 解码，见 audio_io.py）。"""
+    from audio_io import read_audio as _read_audio
+    data, sr = _read_audio(path, dtype="float32", always_2d=True)
     wav = torch.tensor(data.T).unsqueeze(0)  # [1, C, T]
     if wav.shape[1] == 1:
         wav = wav.repeat(1, 2, 1)

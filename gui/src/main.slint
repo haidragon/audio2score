@@ -158,6 +158,18 @@ component StaffNote inherits Rectangle {
     x: (root.note.beat - root.view-start) / root.view-span * root.area-width;
     width: max(4px, root.note.beats / root.view-span * root.area-width);
     height: 100%;
+    // 加线（ledger lines）：五线为 diatonic 30/32/34/36/38，
+    // 低于底线(30) 补 28,26,24…；高于顶线(38) 补 40,42,44…；穿过符头、左右各超出一点
+    for i in 8: Rectangle {
+        property <int> d: root.note.diatonic;
+        property <int> ld: d < 30 ? (28 - i * 2) : (40 + i * 2);
+        property <bool> need: (d < 30 && ld >= d) || (d > 38 && ld <= d);
+        x: max(0px, (root.width - 12px) / 2) - 3px;
+        y: root.center-y - (ld - 34) * (root.line-gap / 2) - 1px;
+        width: 18px; height: 1px;
+        background: root.note.alter != 0 ? #e0a758 : #a8c4c4;
+        opacity: need && (root.note.beat >= root.view-start - 1 && root.note.beat <= root.view-start + root.view-span + 1) ? 1 : 0;
+    }
     // 符头椭圆：diatonic 34(B4) 在中线；每单位半间距
     Rectangle {
         x: max(0px, (root.width - 12px) / 2);
